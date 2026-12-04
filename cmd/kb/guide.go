@@ -84,9 +84,9 @@ Run 'kb areas' to list the valid areas.
 - --why is required (at least 15 characters) and must add context beyond the summary.
 - --agent (or $KB_AGENT) is required and becomes the Agent trailer.
 `)
-	if len(w.Trailers) > 0 {
-		p("- Extra trailers added from the environment:\n")
-		for _, t := range w.Trailers {
+	if len(cfg.UserTrailers) > 0 {
+		p("- Extra trailers from this machine's user config:\n")
+		for _, t := range cfg.UserTrailers {
 			src := []string{}
 			if t.Env != "" {
 				src = append(src, "$"+t.Env)

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseWikiKeepsDefaultsForMissingFields(t *testing.T) {
@@ -54,12 +55,9 @@ func TestParseWikiRejectsBadConfig(t *testing.T) {
 		{`{"ride_along_files": ["["]}`, "bad pattern"},
 		{`{"index_exempt_dirs": ["a/b"]}`, "top-level folder"},
 		{`{"max_file_bytes": 0}`, "must be positive"},
-		{`{"trailers": [{"key": "Agent", "env": "X"}]}`, "written by kb itself"},
-		{`{"trailers": [{"key": "Bad Key", "env": "X"}]}`, "trailer key"},
-		{`{"trailers": [{"key": "A"}]}`, "needs env or command"},
-		{`{"trailers": [{"key": "A", "env": "X"}, {"key": "a", "env": "Y"}]}`, "more than once"},
-		{`{"trailers": [{"key": "A", "command": ["sh", "-c", "id"]}]}`, "only allowed in the user config"},
+		{`{"trailers": [{"key": "A", "env": "GITHUB_TOKEN"}]}`, "trailers can only be set in the user config"},
 		{`{} {}`, "unexpected data"},
+		{`{} ]`, "unexpected data"},
 	} {
 		if _, err := ParseWiki([]byte(tc.json), "test"); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("ParseWiki(%s): err=%v, want %q", tc.json, err, tc.want)
@@ -94,15 +92,38 @@ func TestLoadUserAllowsCommandTrailers(t *testing.T) {
 	}
 }
 
-func TestWithUserTrailersOverridesByKey(t *testing.T) {
-	w := DefaultWiki()
-	w.Trailers = []Trailer{{Key: "Session", Env: "A"}, {Key: "Title", Env: "B"}}
-	got := w.WithUserTrailers([]Trailer{{Key: "title", Command: []string{"x"}}})
-	if len(got.Trailers) != 2 || got.Trailers[0].Key != "Session" || got.Trailers[1].Key != "title" {
-		t.Fatalf("got %+v", got.Trailers)
+func TestLoadUserRejectsBadTrailers(t *testing.T) {
+	for _, tc := range []struct{ json, want string }{
+		{`{"trailers": [{"key": "Agent", "env": "X"}]}`, "written by kb itself"},
+		{`{"trailers": [{"key": "Bad Key", "env": "X"}]}`, "trailer key"},
+		{`{"trailers": [{"key": "A"}]}`, "needs env or command"},
+		{`{"trailers": [{"key": "A", "env": "X"}, {"key": "a", "env": "Y"}]}`, "more than once"},
+		{`{"trailers": [{"key": "A", "command": [""]}]}`, "must name a program"},
+		{`{"repo": "~/kb"} ]`, "unexpected data"},
+	} {
+		p := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(p, []byte(tc.json), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadUser(p); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("LoadUser(%s): err=%v, want %q", tc.json, err, tc.want)
+		}
 	}
-	if len(w.Trailers) != 2 || w.Trailers[1].Key != "Title" {
-		t.Fatalf("original modified: %+v", w.Trailers)
+}
+
+func TestTrailerCommandTimeoutKillsChildren(t *testing.T) {
+	old := TrailerCommandTimeout
+	TrailerCommandTimeout = 300 * time.Millisecond
+	defer func() { TrailerCommandTimeout = old }()
+
+	start := time.Now()
+	// The background sleep keeps stdout open after the shell is killed.
+	_, err := Trailer{Key: "X", Command: []string{"sh", "-c", "sleep 30 & wait"}}.Resolve(func(string) string { return "" })
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Resolve took %s", d)
 	}
 }
 

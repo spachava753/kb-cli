@@ -2,10 +2,10 @@
 
 `kb` reads two kinds of settings:
 
-- **Machine settings** say where the wiki checkout is, where temporary worktrees go, and which remote and branch to sync with. They come from flags, environment variables, or the user config file.
-- **Wiki rules** say which commit areas exist, which files may ride along, which folders skip which checks, the size limit, and extra commit trailers. They live in `.kb.json` at the wiki root and are committed with the wiki.
+- **Machine settings** say where the wiki checkout is, where temporary worktrees go, which remote and branch to sync with, and which extra trailers to add to commits. They come from flags, environment variables, or the user config file.
+- **Wiki rules** say which commit areas exist, which files may ride along, which folders skip which checks, and the size limit. They live in `.kb.json` at the wiki root and are committed with the wiki.
 
-`kb config` prints the resolved machine settings, which config files were found, and the effective wiki rules as JSON.
+`kb config` prints the resolved machine settings, which config files were found, the effective wiki rules as JSON, and any trailers.
 
 ## Machine settings
 
@@ -45,7 +45,7 @@ The user config file is `$XDG_CONFIG_HOME/kb/config.json`, which is usually `~/.
 }
 ```
 
-All keys are optional. A leading `~/` is expanded. `trailers` uses the same format as in `.kb.json` (see [Trailers](#trailers)), with one addition: only user-config trailers may use `command`. A user trailer with the same key as a wiki trailer replaces it.
+All keys are optional. A leading `~/` is expanded. `trailers` is described in [Trailers](#trailers).
 
 Unknown keys are an error, so typos don't go unnoticed.
 
@@ -53,7 +53,7 @@ Unknown keys are an error, so typos don't go unnoticed.
 
 `.kb.json` sits at the wiki root. Every field is optional; a field you leave out keeps its default, and a field you set replaces the default entirely (lists and maps are not merged). A wiki without `.kb.json` uses all the defaults. `kb init` writes a `.kb.json` with every default spelled out.
 
-`kb` reads `.kb.json` from the tree it is checking: `kb finish` uses the copy in the worktree, so a change to the rules is validated by the rules it introduces, and the change shows up in the work log like any other.
+`kb` reads `.kb.json` from the tree it is checking: `kb finish` uses the copy in the worktree, so a change to the rules is validated by the rules it introduces, and the change shows up in the work log like any other. A `.kb.json` that Git ignores is an error, because its rules would apply on one machine but never reach the committed wiki.
 
 The defaults:
 
@@ -71,8 +71,7 @@ The defaults:
   "hints": {
     "large_file": "store large files outside the wiki and link to where they live",
     "secret": "store secrets in a password manager and reference them by name"
-  },
-  "trailers": []
+  }
 }
 ```
 
@@ -124,33 +123,35 @@ The largest file the wiki accepts, in bytes. Files are checked before `kb finish
 
 Advice appended to size and secret failures, for example where your large files or credentials belong instead. Set a hint to `""` to leave it out.
 
-### `trailers`
+## Trailers
 
-Extra [Git trailers](https://git-scm.com/docs/git-interpret-trailers) that `kb finish` adds to each commit, after the body and before the `Agent` trailer. Use them to tie a commit to the agent session, ticket, or host it came from.
+Extra [Git trailers](https://git-scm.com/docs/git-interpret-trailers) that `kb finish` adds to each commit, after the body and before the `Agent` trailer. Use them to tie a commit to the agent session, ticket, or host it came from. They go in the `trailers` list of the [user config](#user-config):
 
 ```json
-"trailers": [
-  { "key": "Session", "env": "AGENT_SESSION_ID", "log_format": "session:{value}" },
-  { "key": "Session-Project", "env": "AGENT_PROJECT_ID", "when_env": "AGENT_SESSION_ID", "required": true }
-]
+{
+  "trailers": [
+    { "key": "Session", "env": "AGENT_SESSION_ID", "log_format": "session:{value}" },
+    { "key": "Session-Project", "env": "AGENT_PROJECT_ID", "when_env": "AGENT_SESSION_ID", "required": true }
+  ]
+}
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `key` | Trailer name: letters, digits and `-`, starting with a letter. `Agent` is reserved. |
 | `env` | Environment variable that supplies the value. Only its first line is used. |
-| `command` | User config only. A program and its arguments, run when `env` is unset or empty; the first non-empty line it prints is the value. It has 5 seconds. |
+| `command` | A program and its arguments, run when `env` is unset or empty; the first non-empty line it prints is the value. It has 5 seconds, after which it and any programs it started are killed. |
 | `when_env` | The trailer applies only when this environment variable is set and non-empty. |
 | `required` | When the trailer applies and has no value, `kb finish` fails. Without `required`, a trailer with no value is left out. |
 | `log_format` | Show the trailer in `kb log` next to the commit hash. `{value}` is replaced with the value. |
 
-`kb finish` checks the outgoing commit again just before pushing, so a required trailer can't be lost during a rebase.
+`kb finish` remembers which trailers it wrote and checks that the commit still has them just before pushing, so none can be lost during a rebase. That check doesn't look at the environment again, so `kb finish --continue` can be run from another shell.
 
-Commands are allowed only in the user config because `.kb.json` comes from the wiki repository: anyone who can push to the wiki could otherwise make every agent that runs `kb finish` execute a program.
+Trailers can't be set in `.kb.json`. Their values come from your environment or from running programs, so if the wiki could define them, anyone who can push to the wiki could copy a local secret such as an API token into a pushed commit message, or make every agent that runs `kb finish` execute a program.
 
-`kb log --trailer Key=value` filters the work log by any trailer, for example `kb log --trailer Session=abc123` or `kb log --trailer Agent=human`.
+`kb log --trailer Key=value` filters the work log by any trailer, for example `kb log --trailer Session=abc123` or `kb log --trailer Agent=human`. Keys are compared without regard to case.
 
-#### Example: tagging commits with an agent host's session
+### Example: tagging commits with an agent host's session
 
 Some agent hosts export the current session in environment variables. This user config adds the session ID, the project, and the session title (read from the host's CLI) to every commit made inside a session, requires all three there, and adds none outside it:
 
@@ -170,7 +171,7 @@ Some agent hosts export the current session in environment variables. This user 
 }
 ```
 
-Replace `HOST_*` and `host-cli` with what your agent host provides. Put trailers that only use `env` in `.kb.json` instead if every machine should add them.
+Replace `HOST_*` and `host-cli` with what your agent host provides.
 
 ## Keeping the checkout fresh
 

@@ -110,13 +110,16 @@ func DefaultWorktreesDir(repoDir string) string {
 	return filepath.Join(filepath.Dir(repoDir), filepath.Base(repoDir)+"-worktrees")
 }
 
-// WikiConfig loads the wiki rules from root/.kb.json and merges in the user's trailers.
+// WikiConfig loads the wiki rules from root/.kb.json. A .kb.json that Git ignores
+// is an error: its rules would apply locally but never reach the committed wiki.
 func (c Config) WikiConfig(root string) (config.Wiki, error) {
-	w, err := config.LoadWiki(root)
-	if err != nil {
-		return w, err
+	if _, err := os.Lstat(filepath.Join(root, config.FileName)); err == nil {
+		// check-ignore exits 0 only when the path is ignored (and not tracked).
+		if _, _, err := runGit(root, "check-ignore", "-q", "--", config.FileName); err == nil {
+			return config.Wiki{}, fmt.Errorf("%s in %s is ignored by Git; it must be committed for its rules to apply (remove it from .gitignore)", config.FileName, root)
+		}
 	}
-	return w.WithUserTrailers(c.UserTrailers), nil
+	return config.LoadWiki(root)
 }
 
 func expandHome(p string) string { return config.ExpandHome(p) }
@@ -279,6 +282,9 @@ type kbSession struct {
 	Summary       string `json:"summary,omitempty"`
 	Why           string `json:"why,omitempty"`
 	Agent         string `json:"agent,omitempty"`
+	// TrailerKeys are the configured trailers the commit was created with; the
+	// outgoing commit must still carry them after rebasing.
+	TrailerKeys []string `json:"trailer_keys,omitempty"`
 }
 
 func sessionPath(wtPath string) (string, error) {
@@ -784,7 +790,7 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 		return res, err
 	}
 
-	trailers, trailerIssues := collectTrailers(opts.Agent, wcfg.Trailers, os.Getenv)
+	trailers, trailerIssues := collectTrailers(opts.Agent, cfg.UserTrailers, os.Getenv)
 	commitIssues = append(commitIssues, trailerIssues...)
 
 	// 2. Validate repo structure, links, Markdown hygiene, naming, file types, size, and secrets.
@@ -812,6 +818,12 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	session.Summary = summary
 	session.Why = why
 	session.Agent = agent
+	session.TrailerKeys = nil
+	for _, t := range trailers {
+		if k, _, ok := parseTrailerLine(t); ok && !strings.EqualFold(k, "Agent") {
+			session.TrailerKeys = append(session.TrailerKeys, k)
+		}
+	}
 	if err := writeSession(wtPath, session); err != nil {
 		return res, fmt.Errorf("record pending commit session: %w", err)
 	}
@@ -998,7 +1010,7 @@ func rebasePushCleanup(cfg Config, wtPath string, session kbSession) (FinishResu
 			return res, fmt.Errorf("worktree %s has uncommitted changes; run `kb finish --continue %s` to fold and validate them", wtPath, wtPath)
 		}
 
-		if err := validateOutgoingCommit(cfg, wtPath); err != nil {
+		if err := validateOutgoingCommit(cfg, wtPath, session); err != nil {
 			return res, err
 		}
 
@@ -1033,8 +1045,10 @@ func rebasePushCleanup(cfg Config, wtPath string, session kbSession) (FinishResu
 }
 
 // validateOutgoingCommit validates the exact commit at HEAD (message, area/scope of its actual diff,
-// required trailers, and full repo CheckRepo on the post-rebase tree) right before `git push`.
-func validateOutgoingCommit(cfg Config, wtPath string) error {
+// the trailers it was created with, and full repo CheckRepo on the post-rebase tree) right before `git push`.
+// Trailers are checked against the session rather than the current environment, so a
+// `kb finish --continue` from another shell is judged by the rules the commit was made under.
+func validateOutgoingCommit(cfg Config, wtPath string, session kbSession) error {
 	wcfg, err := cfg.WikiConfig(wtPath)
 	if err != nil {
 		return err
@@ -1064,12 +1078,9 @@ func validateOutgoingCommit(cfg Config, wtPath string) error {
 	}
 	allIssues = append(allIssues, commitIssues...)
 
-	if trailers["Agent"] == "" {
-		allIssues = append(allIssues, check.Issue{Category: "commit", Message: "outgoing commit is missing required Agent trailer"})
-	}
-	for _, t := range wcfg.Trailers {
-		if t.Required && t.Applies(os.Getenv) && trailers[t.Key] == "" {
-			allIssues = append(allIssues, check.Issue{Category: "commit", Message: fmt.Sprintf("outgoing commit is missing required %s trailer", t.Key)})
+	for _, k := range append([]string{"Agent"}, session.TrailerKeys...) {
+		if trailerValue(trailers, k) == "" {
+			allIssues = append(allIssues, check.Issue{Category: "commit", Message: fmt.Sprintf("outgoing commit is missing its %s trailer", k)})
 		}
 	}
 
@@ -1146,6 +1157,19 @@ func splitBodyAndTrailerBlock(rest string) (body string, trailers map[string]str
 		return body, trailers
 	}
 	return rest, trailers
+}
+
+// trailerValue looks up a trailer by key, ignoring case as Git does.
+func trailerValue(trailers map[string]string, key string) string {
+	if v, ok := trailers[key]; ok {
+		return v
+	}
+	for k, v := range trailers {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
 }
 
 var trailerLineRE = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9-]*):[ \t]*(\S.*)$`)
@@ -1369,17 +1393,7 @@ type LogEntry struct {
 }
 
 // Trailer returns a trailer value by key, compared case-insensitively.
-func (e LogEntry) Trailer(key string) string {
-	if v, ok := e.Trailers[key]; ok {
-		return v
-	}
-	for k, v := range e.Trailers {
-		if strings.EqualFold(k, key) {
-			return v
-		}
-	}
-	return ""
-}
+func (e LogEntry) Trailer(key string) string { return trailerValue(e.Trailers, key) }
 
 // Log reads commits from remote/branch (or HEAD) and filters by area/trailers/since.
 func Log(cfg Config, opts LogOptions) ([]LogEntry, error) {

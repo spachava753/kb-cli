@@ -52,21 +52,25 @@ func clearSessionEnv(t *testing.T) {
 }
 
 // testWikiConfig gives the test wiki closed root scopes for tasks.md and root meta files,
-// lets tasks.md ride along with folder commits, and adds session trailers taken from
-// TEST_* environment variables (the way an agent host can tag commits with its session).
+// and lets tasks.md ride along with folder commits.
 const testWikiConfig = `{
   "root_scopes": {
     "tasks": ["tasks.md"],
     "wiki": ["AGENTS.md", "README.md", ".gitignore", ".kb.json"]
   },
-  "ride_along_files": ["README.md", "tasks.md"],
-  "trailers": [
-    {"key": "Session", "env": "TEST_SESSION_ID", "log_format": "session:{value}"},
-    {"key": "Session-Project", "env": "TEST_PROJECT_ID", "when_env": "TEST_SESSION_ID", "required": true},
-    {"key": "Session-Title", "env": "TEST_SESSION_TITLE", "when_env": "TEST_SESSION_ID", "required": true}
-  ]
+  "ride_along_files": ["README.md", "tasks.md"]
 }
 `
+
+// testUserTrailers are session trailers taken from TEST_* environment variables, the way
+// an agent host can tag commits with its session.
+func testUserTrailers() []config.Trailer {
+	return []config.Trailer{
+		{Key: "Session", Env: "TEST_SESSION_ID", LogFormat: "session:{value}"},
+		{Key: "Session-Project", Env: "TEST_PROJECT_ID", WhenEnv: "TEST_SESSION_ID", Required: true},
+		{Key: "Session-Title", Env: "TEST_SESSION_TITLE", WhenEnv: "TEST_SESSION_ID", Required: true},
+	}
+}
 
 func setupTestRepo(t *testing.T) (Config, string) {
 	t.Helper()
@@ -106,6 +110,7 @@ func setupTestRepo(t *testing.T) (Config, string) {
 		WorktreesDir: wtDir,
 		Remote:       "origin",
 		Branch:       "main",
+		UserTrailers: testUserTrailers(),
 	}, bareDir
 }
 
@@ -422,7 +427,7 @@ func TestRequiredAttributionTrailers(t *testing.T) {
 	}
 
 	// A user-config trailer whose command fails must also block the commit.
-	cfg.UserTrailers = []config.Trailer{{Key: "Session-Title", Env: "TEST_SESSION_TITLE", Command: []string{"/nonexistent/session-title"}, WhenEnv: "TEST_SESSION_ID", Required: true}}
+	cfg.UserTrailers[2].Command = []string{"/nonexistent/session-title"}
 	if _, err := Finish(cfg, FinishOptions{
 		Worktree: wt,
 		Area:     "tasks",
@@ -434,7 +439,7 @@ func TestRequiredAttributionTrailers(t *testing.T) {
 	}
 
 	// A working command supplies the value.
-	cfg.UserTrailers[0].Command = []string{"sh", "-c", "printf '\\n  Title from command  \\nsecond line\\n'"}
+	cfg.UserTrailers[2].Command = []string{"sh", "-c", "printf '\\n  Title from command  \\nsecond line\\n'"}
 	if _, err := Finish(cfg, FinishOptions{
 		Worktree: wt,
 		Area:     "tasks",
@@ -586,7 +591,7 @@ func TestRebaseConflictAndContinue(t *testing.T) {
 }
 
 func TestIsNonFastForwardNarrow(t *testing.T) {
-	if isNonFastForward("error: failed to push some refs to 'home'\nremote: permission denied") {
+	if isNonFastForward("error: failed to push some refs to 'origin'\nremote: permission denied") {
 		t.Fatal("generic 'failed to push some refs' must not be treated as retryable contention")
 	}
 	if !isNonFastForward("! [rejected] HEAD -> main (non-fast-forward)") {
@@ -926,5 +931,64 @@ func TestSyncSkipsIfBranchSwitchesDuringFetch(t *testing.T) {
 	// Verify `feature` branch was NOT fast-forwarded.
 	if gotHead := mustGit(t, cfg.RepoDir, "rev-parse", "HEAD"); gotHead != baseHead {
 		t.Fatalf("feature branch was erroneously advanced from %s to %s", baseHead, gotHead)
+	}
+}
+
+// The outgoing check compares the rebased commit with the trailers it was created with,
+// not with the environment of whoever runs --continue.
+func TestContinueFromAnotherEnvironmentKeepsTrailerRules(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt1, err := Begin(cfg, "env-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2, err := Begin(cfg, "env-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt1, "tasks.md", "# Tasks\n\n- [ ] From one\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt1, Area: "tasks", Summary: "Add task one", Why: "First agent adds its task.", Agent: "one"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The second commit is made inside a session and conflicts on rebase.
+	t.Setenv("TEST_SESSION_ID", "sess_two")
+	t.Setenv("TEST_PROJECT_ID", "proj_wiki")
+	t.Setenv("TEST_SESSION_TITLE", "Second task")
+	writeTestFile(t, wt2, "tasks.md", "# Tasks\n\n- [ ] From two\n")
+	var conflict *RebaseConflictError
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt2, Area: "tasks", Summary: "Add task two", Why: "Second agent adds its task.", Agent: "two"}); !errors.As(err, &conflict) {
+		t.Fatalf("expected rebase conflict, got %v", err)
+	}
+
+	// Someone resolves it from a shell outside the session.
+	clearSessionEnv(t)
+	writeTestFile(t, wt2, "tasks.md", "# Tasks\n\n- [ ] From one\n- [ ] From two\n")
+	mustGit(t, wt2, "add", "tasks.md")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt2, Continue: true}); err != nil {
+		t.Fatalf("continue outside the session: %v", err)
+	}
+	entries, err := Log(cfg, LogOptions{Limit: 1})
+	if err != nil || len(entries) != 1 || entries[0].Trailer("session") != "sess_two" || entries[0].Trailer("SESSION-TITLE") != "Second task" {
+		t.Fatalf("unexpected entry: %+v (err=%v)", entries, err)
+	}
+}
+
+func TestFinishRejectsIgnoredWikiConfig(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "ignored-config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+	// Untrack .kb.json and ignore it, then loosen the rules locally.
+	mustGit(t, wt, "rm", "-q", "--cached", ".kb.json")
+	writeTestFile(t, wt, ".gitignore", ".kb.json\n")
+	writeTestFile(t, wt, ".kb.json", `{"naming": {"enabled": false}}`+"\n")
+	writeTestFile(t, wt, "Bad Name.md", "# Bad\n")
+	writeTestFile(t, wt, "README.md", "# Wiki\n\n- [Travel](travel/README.md)\n- [Finances](finances/README.md)\n- [Tasks](tasks.md)\n- [Bad](Bad%20Name.md)\n")
+	_, err = Finish(cfg, FinishOptions{Worktree: wt, Area: "wiki", Summary: "Loosen naming", Why: "Trying to sneak in rules that are never committed.", Agent: "test"})
+	if err == nil || !strings.Contains(err.Error(), "is ignored by Git") {
+		t.Fatalf("expected ignored-config error, got %v", err)
 	}
 }

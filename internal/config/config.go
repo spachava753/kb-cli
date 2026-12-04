@@ -2,13 +2,14 @@
 //
 //   - The wiki config file (.kb.json at the wiki root), which is checked into the
 //     wiki and holds the wiki's rules: root scopes, ride-along files, folders
-//     exempt from checks, naming rules, the file size limit, and trailers taken
-//     from environment variables.
+//     exempt from checks, naming rules, and the file size limit.
 //   - The user config file ($XDG_CONFIG_HOME/kb/config.json, usually
 //     ~/.config/kb/config.json), which is local to one machine and holds where
-//     the wiki lives and which remote and branch to use. Only the user config may
-//     define trailers whose values come from running a command, so a wiki's
-//     contents can never make kb execute programs.
+//     the wiki lives, which remote and branch to use, and extra commit trailers.
+//     Trailers live only here because their values come from the environment or
+//     from running a command: if the wiki could define them, anyone who can push
+//     to the wiki could copy a local secret into a pushed commit message or make
+//     kb run a program.
 package config
 
 import (
@@ -17,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -24,6 +26,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -33,8 +36,9 @@ const FileName = ".kb.json"
 // DefaultMaxFileBytes is the default per-file size limit (1 MiB).
 const DefaultMaxFileBytes int64 = 1 << 20
 
-// TrailerCommandTimeout bounds how long a trailer command may run.
-const TrailerCommandTimeout = 5 * time.Second
+// TrailerCommandTimeout bounds how long a trailer command may run. It is a
+// variable so tests can shorten it.
+var TrailerCommandTimeout = 5 * time.Second
 
 // Wiki holds the effective rules for one wiki, after defaults are applied.
 type Wiki struct {
@@ -52,8 +56,6 @@ type Wiki struct {
 	MaxFileBytes int64 `json:"max_file_bytes"`
 	// Hints are appended to some error messages to tell people where things belong instead.
 	Hints Hints `json:"hints"`
-	// Trailers are extra commit trailers added by `kb finish`.
-	Trailers []Trailer `json:"trailers"`
 }
 
 // Naming configures the naming check.
@@ -72,14 +74,14 @@ type Hints struct {
 	Secret    string `json:"secret"`
 }
 
-// Trailer describes one extra commit trailer.
+// Trailer describes one extra commit trailer, defined in the user config.
 type Trailer struct {
 	// Key is the trailer name, for example "Session".
 	Key string `json:"key"`
 	// Env is the environment variable that supplies the value.
 	Env string `json:"env,omitempty"`
 	// Command, if set, is run when Env is unset or empty; the first non-empty line
-	// of its standard output becomes the value. Only allowed in the user config.
+	// of its standard output becomes the value.
 	Command []string `json:"command,omitempty"`
 	// WhenEnv makes the trailer apply only when this environment variable is non-empty.
 	WhenEnv string `json:"when_env,omitempty"`
@@ -98,7 +100,8 @@ type rawWiki struct {
 	Naming          *rawNaming           `json:"naming"`
 	MaxFileBytes    *int64               `json:"max_file_bytes"`
 	Hints           *rawHints            `json:"hints"`
-	Trailers        *[]Trailer           `json:"trailers"`
+	// Trailers is rejected with a pointer to the user config.
+	Trailers json.RawMessage `json:"trailers"`
 }
 
 type rawNaming struct {
@@ -128,7 +131,6 @@ func DefaultWiki() Wiki {
 			LargeFile: "store large files outside the wiki and link to where they live",
 			Secret:    "store secrets in a password manager and reference them by name",
 		},
-		Trailers: []Trailer{},
 	}
 }
 
@@ -205,9 +207,9 @@ func ParseWiki(data []byte, name string) (Wiki, error) {
 		}
 	}
 	if raw.Trailers != nil {
-		cfg.Trailers = nonNil(*raw.Trailers)
+		return cfg, fmt.Errorf("invalid %s: trailers can only be set in the user config (see `kb config`), because a wiki must not choose which local environment values or commands end up in commit messages", name)
 	}
-	if err := cfg.validate(false); err != nil {
+	if err := cfg.validate(); err != nil {
 		return cfg, fmt.Errorf("invalid %s: %w", name, err)
 	}
 	return cfg, nil
@@ -226,13 +228,13 @@ func decodeStrict(data []byte, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
-	if dec.More() {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("unexpected data after the JSON object")
 	}
 	return nil
 }
 
-func (w Wiki) validate(allowCommands bool) error {
+func (w Wiki) validate() error {
 	for name, patterns := range w.RootScopes {
 		if !scopeNameRE.MatchString(name) {
 			return fmt.Errorf("root scope name %q must be lowercase letters, digits, '_' or '-'", name)
@@ -269,10 +271,10 @@ func (w Wiki) validate(allowCommands bool) error {
 	if w.MaxFileBytes <= 0 {
 		return fmt.Errorf("max_file_bytes must be positive")
 	}
-	return validateTrailers(w.Trailers, allowCommands)
+	return nil
 }
 
-func validateTrailers(trailers []Trailer, allowCommands bool) error {
+func validateTrailers(trailers []Trailer) error {
 	seen := map[string]bool{}
 	for _, t := range trailers {
 		if !trailerKeyRE.MatchString(t.Key) {
@@ -296,9 +298,6 @@ func validateTrailers(trailers []Trailer, allowCommands bool) error {
 			return fmt.Errorf("trailer %q: invalid when_env name %q", t.Key, t.WhenEnv)
 		}
 		if len(t.Command) > 0 {
-			if !allowCommands {
-				return fmt.Errorf("trailer %q: command is only allowed in the user config, not in the wiki's %s", t.Key, FileName)
-			}
 			if t.Command[0] == "" {
 				return fmt.Errorf("trailer %q: command[0] must name a program", t.Key)
 			}
@@ -362,27 +361,6 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// WithUserTrailers returns a copy of w with the user config's trailers appended.
-// A user trailer with the same key as a wiki trailer replaces it.
-func (w Wiki) WithUserTrailers(user []Trailer) Wiki {
-	if len(user) == 0 {
-		return w
-	}
-	override := map[string]bool{}
-	for _, t := range user {
-		override[strings.ToLower(t.Key)] = true
-	}
-	merged := make([]Trailer, 0, len(w.Trailers)+len(user))
-	for _, t := range w.Trailers {
-		if !override[strings.ToLower(t.Key)] {
-			merged = append(merged, t)
-		}
-	}
-	merged = append(merged, user...)
-	w.Trailers = merged
-	return w
-}
-
 // Applies reports whether the trailer applies in the current environment.
 func (t Trailer) Applies(getenv func(string) string) bool {
 	return t.WhenEnv == "" || strings.TrimSpace(getenv(t.WhenEnv)) != ""
@@ -401,10 +379,27 @@ func (t Trailer) Resolve(getenv func(string) string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), TrailerCommandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...).Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...)
+	// Run the command in its own process group and kill the whole group on timeout,
+	// and stop waiting for output shortly after, so a child that keeps stdout open
+	// can't hang kb finish.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("run %s: timed out after %s", t.Command[0], TrailerCommandTimeout)
+		}
 		return "", fmt.Errorf("run %s: %w", t.Command[0], err)
 	}
+	out := stdout.Bytes()
 	for _, line := range strings.Split(string(out), "\n") {
 		if v := strings.TrimSpace(line); v != "" {
 			return v, nil
@@ -471,7 +466,7 @@ func LoadUser(p string) (User, error) {
 	if err := decodeStrict(data, &u); err != nil {
 		return u, fmt.Errorf("parse %s: %w", p, err)
 	}
-	if err := validateTrailers(u.Trailers, true); err != nil {
+	if err := validateTrailers(u.Trailers); err != nil {
 		return u, fmt.Errorf("invalid %s: %w", p, err)
 	}
 	return u, nil

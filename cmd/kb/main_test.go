@@ -235,11 +235,23 @@ func TestInvalidWikiConfigIsReported(t *testing.T) {
 	if code != 1 || !strings.Contains(stderr, `unknown field "root_scope"`) {
 		t.Fatalf("expected unknown field error, got code=%d stderr=%q", code, stderr)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".kb.json"), []byte(`{"trailers": [{"key": "X", "command": ["true"]}]}`), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".kb.json"), []byte(`{"trailers": [{"key": "X", "env": "GITHUB_TOKEN"}]}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	code, _, stderr = runCLI("check", dir)
-	if code != 1 || !strings.Contains(stderr, "command is only allowed in the user config") {
-		t.Fatalf("expected command rejection, got code=%d stderr=%q", code, stderr)
+	if code != 1 || !strings.Contains(stderr, "trailers can only be set in the user config") {
+		t.Fatalf("expected trailers rejection, got code=%d stderr=%q", code, stderr)
+	}
+
+	// An ignored .kb.json would apply locally but never be committed.
+	if err := os.WriteFile(filepath.Join(dir, ".kb.json"), []byte(`{"naming": {"enabled": false}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*.json\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr = runCLI("check", dir)
+	if code != 1 || !strings.Contains(stderr, "is ignored by Git") {
+		t.Fatalf("expected ignored-config error, got code=%d stderr=%q", code, stderr)
 	}
 }

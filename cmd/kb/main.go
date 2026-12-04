@@ -65,8 +65,8 @@ commit with your Git identity. It does not add a remote; do that next:
 	"config": `Usage: kb config
 
 Print where kb looks for the wiki and its worktrees, the remote and branch, which
-config files were read, and the wiki's effective rules as JSON (defaults merged
-with .kb.json from the main checkout).
+config files were read, the wiki's effective rules as JSON (defaults merged with
+.kb.json from the main checkout), and any trailers from the user config.
 `,
 	"guide": `Usage: kb guide
 
@@ -274,7 +274,7 @@ func cmdGuide(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 	}
 	w, err := cfg.WikiConfig(cfg.RepoDir)
 	if err != nil {
-		w = config.DefaultWiki().WithUserTrailers(cfg.UserTrailers)
+		w = config.DefaultWiki()
 	}
 	fmt.Fprint(stdout, renderGuide(cfg, w, err))
 	return 0
@@ -358,6 +358,14 @@ func cmdConfig(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "\nEffective wiki rules:\n%s\n", data)
+	if len(cfg.UserTrailers) > 0 {
+		data, err := json.MarshalIndent(cfg.UserTrailers, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "\nTrailers (from the user config):\n%s\n", data)
+	}
 	return 0
 }
 
@@ -645,11 +653,7 @@ func cmdLog(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	// Trailers with a log_format in .kb.json are shown next to the hash.
-	w, werr := cfg.WikiConfig(cfg.RepoDir)
-	if werr != nil {
-		w = config.DefaultWiki().WithUserTrailers(cfg.UserTrailers)
-	}
+	// Trailers with a log_format in the user config are shown next to the hash.
 	lastDate := ""
 	for _, e := range entries {
 		if e.Date != lastDate {
@@ -660,7 +664,7 @@ func cmdLog(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 			lastDate = e.Date
 		}
 		meta := e.Hash
-		for _, t := range w.Trailers {
+		for _, t := range cfg.UserTrailers {
 			if s := t.FormatLog(e.Trailer(t.Key)); s != "" {
 				meta += " " + s
 			}

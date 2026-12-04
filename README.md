@@ -87,9 +87,9 @@ To keep the main checkout current while agents push from other worktrees or mach
 
 There are two kinds of settings.
 
-**Where things are** is per machine: the wiki checkout, the folder for temporary worktrees, the remote and the branch. Set them with flags (`--repo`, `--worktrees`, `--remote`, `--branch`), environment variables (`KB_REPO`, `KB_WORKTREES_DIR`, `KB_REMOTE`, `KB_BRANCH`), or `~/.config/kb/config.json`. The defaults are `~/kb`, `~/kb-worktrees`, `origin` and `main`.
+**Machine settings** say where things are: the wiki checkout, the folder for temporary worktrees, the remote and the branch. Set them with flags (`--repo`, `--worktrees`, `--remote`, `--branch`), environment variables (`KB_REPO`, `KB_WORKTREES_DIR`, `KB_REMOTE`, `KB_BRANCH`), or `~/.config/kb/config.json`. The defaults are `~/kb`, `~/kb-worktrees`, `origin` and `main`. The user config can also add [commit trailers](docs/configuration.md#trailers) taken from environment variables or commands, for example to tag each commit with the agent session it came from.
 
-**The wiki's rules** live in `.kb.json` at the wiki root, so every machine and agent uses the same ones. For example, a wiki that keeps a to-do list at the root, exempts a tooling folder from the index checks, and tags commits with the agent session they came from:
+**The wiki's rules** live in `.kb.json` at the wiki root, so every machine and agent uses the same ones. For example, a wiki that keeps a to-do list at the root and exempts a tooling folder from the index and naming checks:
 
 ```json
 {
@@ -99,10 +99,7 @@ There are two kinds of settings.
   },
   "ride_along_files": ["README.md", "tasks.md"],
   "index_exempt_dirs": ["tools"],
-  "naming": { "exempt_dirs": ["tools"] },
-  "trailers": [
-    { "key": "Session", "env": "AGENT_SESSION_ID", "log_format": "session:{value}" }
-  ]
+  "naming": { "exempt_dirs": ["tools"] }
 }
 ```
 
