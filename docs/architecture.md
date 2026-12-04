@@ -56,24 +56,25 @@ The session file is how `kb finish` and `kb abort` know a worktree is theirs to 
 ### `kb finish`
 
 1. **Ownership and state.** Confirms the worktree belongs to the configured repository and has a session. Refuses to run while a rebase is in progress (that needs `--continue`), and refuses worktrees with commits that `kb finish` didn't make.
-2. **File safety before staging.** Checks every tracked and untracked, non-ignored file for symlinks, special files, size, and secrets *before* `git add`, so a rejected file never enters `.git/objects`.
-3. **Stage.** `git add -A`.
-4. **Validate.** Checks the commit metadata (area, scope of the staged files, summary, body), resolves the trailers, and runs every content check on the whole wiki. All problems are reported together.
-5. **Record intent.** Marks the session as having a pending commit, with the area, summary, body, agent and the keys of the trailers it is writing, written atomically (temp file, fsync, rename).
-6. **Commit.** `git commit` with the work-log message. If Git reports an error but the commit exists (for example a failing `post-commit` hook), the session already says so and `--continue` picks it up.
-7. **Rebase, validate, push**, up to 5 times:
+2. **Catch up.** Fetches upstream and, if the worktree is strictly behind it, fast-forwards it with `git merge --ff-only`, keeping the uncommitted edits. The edit is then checked against the wiki and the `.kb.json` rules it will land on, not the snapshot from `kb begin`, so rule changes and other agents' pushes since then are taken into account before anything is committed. If Git refuses because local edits overlap upstream changes, the edit is checked as it is and the rebase in step 8 brings it up to date.
+3. **File safety before staging.** Checks every tracked and untracked, non-ignored file for symlinks, special files, size, and secrets *before* `git add`, so a rejected file never enters `.git/objects`.
+4. **Stage.** `git add -A`.
+5. **Validate.** Checks the commit metadata (area, scope of the staged files, summary, body), resolves the trailers, and runs every content check on the whole wiki. All problems are reported together.
+6. **Record intent.** Marks the session as having a pending commit, with the area, summary, body, agent and the keys of the trailers it is writing, written atomically (temp file, fsync, rename).
+7. **Commit.** `git commit` with the work-log message. If Git reports an error but the commit exists (for example a failing `post-commit` hook), the session already says so and `--continue` picks it up.
+8. **Rebase, validate, push**, up to 5 times:
    1. Fetch upstream under the sync lock.
    2. `git rebase --reapply-cherry-picks <remote>/<branch>`. A conflict stops here with instructions; resolve, `git add`, then `kb finish --continue`.
    3. If the rebase dropped the commit because upstream already has the same change, remove the worktree, sync, and report "already applied upstream".
    4. Refuse to push more than one commit.
    5. Validate the exact outgoing commit again: subject format, the area against the files the commit actually changes, that it still has every trailer recorded in the session, and every content check on the rebased tree, using the rules in the committed `.kb.json`. This catches changes that are fine alone but broken together, such as a new link to a page another agent just deleted.
    6. `git push <remote> HEAD:refs/heads/<branch>`. If another push won the race (non-fast-forward), start over from the fetch.
-8. **Clean up.** Remove the worktree and run `kb sync` on the main checkout. A sync that is skipped (for example because the checkout has local edits) is a warning, not a failure: the commit is already pushed.
+9. **Clean up.** Remove the worktree and run `kb sync` on the main checkout. A sync that is skipped (for example because the checkout has local edits) is a warning, not a failure: the commit is already pushed.
 
 ### `kb finish --continue`
 
-- **During a rebase:** checks that no conflicted files remain, validates the resolved tree and staged files while still inside the rebase (so a bad resolution can still be fixed), then runs `git rebase --continue` and goes to step 7.
-- **After a failed check or push:** if the worktree has new edits, runs the file-safety check, stages them, validates the whole change against the commit's parent, and amends the commit. Then goes to step 7.
+- **During a rebase:** checks that no conflicted files remain, validates the resolved tree and staged files while still inside the rebase (so a bad resolution can still be fixed), then runs `git rebase --continue` and goes to step 8.
+- **After a failed check or push:** if the worktree has new edits, runs the file-safety check, stages them, validates the whole change against the commit's parent, and amends the commit. Then goes to step 8.
 - **If the earlier `kb finish` stopped before creating the commit:** says to run `kb finish` with the original flags again.
 
 ### `kb abort`

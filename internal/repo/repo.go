@@ -759,6 +759,24 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 		}
 	}
 
+	// Bring the uncommitted edit up to the latest upstream first, so it is checked against
+	// the wiki (and the .kb.json rules) it will actually land on, not the snapshot from
+	// `kb begin`. If the fast-forward isn't possible (for example local edits overlap
+	// upstream changes), validate as-is; the rebase after committing handles the rest.
+	if session.BaseHead == "" || curHead == session.BaseHead {
+		newHead, err := fastForwardUncommitted(cfg, wtPath, curHead)
+		if err != nil {
+			return res, err
+		}
+		if newHead != curHead {
+			curHead = newHead
+			session.BaseHead = newHead
+			if err := writeSession(wtPath, session); err != nil {
+				return res, fmt.Errorf("record new base after fast-forward: %w", err)
+			}
+		}
+	}
+
 	wcfg, err := cfg.WikiConfig(wtPath)
 	if err != nil {
 		return res, err
@@ -839,6 +857,30 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	}
 
 	return rebasePushCleanup(cfg, wtPath, session)
+}
+
+// fastForwardUncommitted fetches upstream and, when the worktree's HEAD is strictly behind
+// it, fast-forwards HEAD while keeping uncommitted edits. It returns the resulting HEAD.
+// A fetch failure is an error; a fast-forward Git refuses (overlapping local edits) is not.
+func fastForwardUncommitted(cfg Config, wtPath, curHead string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultGitTimeout)
+	defer cancel()
+	if err := fetchRemoteLocked(ctx, cfg); err != nil {
+		return curHead, err
+	}
+	targetRef := cfg.Remote + "/" + cfg.Branch
+	ahead, behind, err := aheadBehind(ctx, wtPath, "HEAD", targetRef)
+	if err != nil || ahead > 0 || behind == 0 {
+		return curHead, err
+	}
+	if _, _, err := runGitContext(ctx, wtPath, nil, "merge", "--ff-only", "--quiet", targetRef); err != nil {
+		return curHead, nil
+	}
+	out, stderr, err := runGitContext(ctx, wtPath, nil, "rev-parse", "HEAD")
+	if err != nil {
+		return curHead, fmt.Errorf("read worktree HEAD after fast-forward: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out), nil
 }
 
 func finishContinue(cfg Config, wtPath string, session kbSession) (FinishResult, error) {

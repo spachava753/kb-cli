@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,6 +228,32 @@ func TestParallelFinishRebaseRetry(t *testing.T) {
 func TestPostRebaseCheckBlocksBrokenCrossAgentLink(t *testing.T) {
 	cfg, _ := setupTestRepo(t)
 
+	// A long shared tasks.md lets both agents edit it without a rebase conflict, which
+	// keeps kb finish from fast-forwarding Agent A before committing (its local edit
+	// overlaps an upstream change), so the check after the rebase is what catches the link.
+	var lines []string
+	for i := 1; i <= 15; i++ {
+		lines = append(lines, fmt.Sprintf("- [ ] Item %d", i))
+	}
+	tasks := func(first, last string) string {
+		l := append([]string{}, lines...)
+		if first != "" {
+			l[0] = first
+		}
+		if last != "" {
+			l[len(l)-1] = last
+		}
+		return "# Tasks\n\n" + strings.Join(l, "\n") + "\n"
+	}
+	seed, err := Begin(cfg, "seed-tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, seed, "tasks.md", tasks("", ""))
+	if _, err := Finish(cfg, FinishOptions{Worktree: seed, Area: "tasks", Summary: "Seed task list", Why: "A longer list for the test.", Agent: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
 	wtA, err := Begin(cfg, "link-budget")
 	if err != nil {
 		t.Fatal(err)
@@ -241,6 +268,7 @@ func TestPostRebaseCheckBlocksBrokenCrossAgentLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, wtB, "finances/README.md", "# Finances\n")
+	writeTestFile(t, wtB, "tasks.md", tasks("- [x] Item 1", ""))
 	if _, err := Finish(cfg, FinishOptions{
 		Worktree: wtB,
 		Area:     "finances",
@@ -254,6 +282,7 @@ func TestPostRebaseCheckBlocksBrokenCrossAgentLink(t *testing.T) {
 	// Agent A adds a travel note linking to ../finances/budget.md (valid in A's base, broken after rebase).
 	writeTestFile(t, wtA, "travel/trip.md", "# Trip\n\nSee [budget](../finances/budget.md).\n")
 	writeTestFile(t, wtA, "travel/README.md", "# Travel\n\n- [Trip](trip.md)\n")
+	writeTestFile(t, wtA, "tasks.md", tasks("", "- [x] Item 15"))
 
 	_, err = Finish(cfg, FinishOptions{
 		Worktree: wtA,
@@ -285,6 +314,44 @@ func TestPostRebaseCheckBlocksBrokenCrossAgentLink(t *testing.T) {
 	}
 	if res.CommitHash == "" {
 		t.Fatal("expected commit hash after fixing post-rebase error")
+	}
+	if data, err := os.ReadFile(filepath.Join(cfg.RepoDir, "tasks.md")); err != nil || !strings.Contains(string(data), "- [x] Item 1\n") || !strings.Contains(string(data), "- [x] Item 15\n") {
+		t.Fatalf("expected both task edits upstream, got %q (err=%v)", data, err)
+	}
+}
+
+// When the worktree can be fast-forwarded, the same broken link is caught before any
+// commit is made, and fixing it only needs another plain kb finish.
+func TestBrokenCrossAgentLinkCaughtBeforeCommit(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wtA, err := Begin(cfg, "link-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtB, err := Begin(cfg, "delete-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(wtB, "finances/budget.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB, "finances/README.md", "# Finances\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wtB, Area: "finances", Summary: "Remove obsolete budget page", Why: "Removed obsolete budget draft and its index link.", Agent: "AgentB"}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, wtA, "travel/trip.md", "# Trip\n\nSee [budget](../finances/budget.md).\n")
+	writeTestFile(t, wtA, "travel/README.md", "# Travel\n\n- [Trip](trip.md)\n")
+	opts := FinishOptions{Worktree: wtA, Area: "travel", Summary: "Add trip note", Why: "Added a travel note for the next trip.", Agent: "AgentA"}
+	if _, err := Finish(cfg, opts); err == nil || !strings.Contains(err.Error(), "broken relative link") {
+		t.Fatalf("expected broken link before commit, got %v", err)
+	}
+	if n := mustGit(t, wtA, "rev-list", "--count", "HEAD", "^origin/main"); n != "0" {
+		t.Fatalf("expected no commit in the worktree, found %s", n)
+	}
+	writeTestFile(t, wtA, "travel/trip.md", "# Trip\n\nSee [finances](../finances/README.md).\n")
+	if _, err := Finish(cfg, opts); err != nil {
+		t.Fatalf("finish after fixing the link: %v", err)
 	}
 }
 
@@ -1011,5 +1078,39 @@ func TestOutgoingCheckUsesCommittedWikiConfig(t *testing.T) {
 	}
 	if out := mustGit(t, filepath.Dir(cfg.WorktreesDir), "--git-dir", filepath.Join(filepath.Dir(cfg.WorktreesDir), "bare.git"), "log", "-1", "--format=%s"); out != "wiki: Initial commit" {
 		t.Fatalf("nothing should have been pushed, upstream head is %q", out)
+	}
+}
+
+// A worktree begun before an upstream rule change is checked against the new rules:
+// kb finish fast-forwards the uncommitted edit before validating it.
+func TestFinishValidatesAgainstLatestUpstreamRules(t *testing.T) {
+	cfg, bare := setupTestRepo(t)
+	wt, err := Begin(cfg, "before-rule-change")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upstream turns off the naming check.
+	rules, err := Begin(cfg, "rule-change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rules, ".kb.json", strings.Replace(testWikiConfig, `"ride_along_files"`, `"naming": {"enabled": false},
+  "ride_along_files"`, 1))
+	if _, err := Finish(cfg, FinishOptions{Worktree: rules, Area: "wiki", Summary: "Turn off naming check", Why: "Names in this wiki no longer need to be lowercase.", Agent: "test"}); err != nil {
+		t.Fatalf("rule change: %v", err)
+	}
+
+	// The older worktree adds a file only the new rules allow.
+	writeTestFile(t, wt, "travel/Trip Plan.md", "# Trip plan\n")
+	writeTestFile(t, wt, "travel/README.md", "# Travel\n\n- [Trip plan](Trip%20Plan.md)\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt, Area: "travel", Summary: "Add trip plan", Why: "Started planning under the relaxed naming rules.", Agent: "test"}); err != nil {
+		t.Fatalf("finish after rule change: %v", err)
+	}
+	if got := mustGit(t, bare, "log", "-1", "--format=%s"); got != "travel: Add trip plan" {
+		t.Fatalf("upstream head is %q", got)
+	}
+	if n := mustGit(t, bare, "rev-list", "--count", "main"); n != "3" {
+		t.Fatalf("expected 3 commits upstream, got %s", n)
 	}
 }

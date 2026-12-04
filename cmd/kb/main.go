@@ -86,7 +86,8 @@ Example:
   kb finish <worktree> --area <area> --summary <summary> --why-file <path|-> [--agent <agent>]
   kb finish --continue <worktree>
 
-Validate the whole wiki, create one work-log commit with trailers, rebase onto
+Bring the worktree up to the latest <remote>/<branch> when it can fast-forward,
+validate the whole wiki, create one work-log commit with trailers, rebase onto
 <remote>/<branch> and validate again, push (retrying when another push wins the race),
 remove the temporary worktree, and fast-forward the main checkout.
 
