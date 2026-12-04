@@ -66,7 +66,7 @@ The session file is how `kb finish` and `kb abort` know a worktree is theirs to 
    2. `git rebase --reapply-cherry-picks <remote>/<branch>`. A conflict stops here with instructions; resolve, `git add`, then `kb finish --continue`.
    3. If the rebase dropped the commit because upstream already has the same change, remove the worktree, sync, and report "already applied upstream".
    4. Refuse to push more than one commit.
-   5. Validate the exact outgoing commit again: subject format, the area against the files the commit actually changes, that it still has every trailer recorded in the session, and every content check on the rebased tree. This catches changes that are fine alone but broken together, such as a new link to a page another agent just deleted.
+   5. Validate the exact outgoing commit again: subject format, the area against the files the commit actually changes, that it still has every trailer recorded in the session, and every content check on the rebased tree, using the rules in the committed `.kb.json`. This catches changes that are fine alone but broken together, such as a new link to a page another agent just deleted.
    6. `git push <remote> HEAD:refs/heads/<branch>`. If another push won the race (non-fast-forward), start over from the fetch.
 8. **Clean up.** Remove the worktree and run `kb sync` on the main checkout. A sync that is skipped (for example because the checkout has local edits) is a warning, not a failure: the commit is already pushed.
 

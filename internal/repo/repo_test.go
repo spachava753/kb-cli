@@ -992,3 +992,24 @@ func TestFinishRejectsIgnoredWikiConfig(t *testing.T) {
 		t.Fatalf("expected ignored-config error, got %v", err)
 	}
 }
+
+// The outgoing check uses the rules committed at HEAD, not a locally hidden .kb.json.
+func TestOutgoingCheckUsesCommittedWikiConfig(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "skip-worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+	mustGit(t, wt, "update-index", "--skip-worktree", ".kb.json")
+	writeTestFile(t, wt, ".kb.json", `{"root_scopes": {"wiki": ["*"]}, "naming": {"enabled": false}}`+"\n")
+	writeTestFile(t, wt, "Bad Name.md", "# Bad\n")
+	writeTestFile(t, wt, "README.md", "# Wiki\n\n- [Travel](travel/README.md)\n- [Finances](finances/README.md)\n- [Tasks](tasks.md)\n- [Bad](Bad%20Name.md)\n")
+	_, err = Finish(cfg, FinishOptions{Worktree: wt, Area: "wiki", Summary: "Add badly named note", Why: "Trying to pass under rules that are never committed.", Agent: "test"})
+	if err == nil || !strings.Contains(err.Error(), "[naming] Bad Name.md") {
+		t.Fatalf("expected naming failure from committed rules, got %v", err)
+	}
+	if out := mustGit(t, filepath.Dir(cfg.WorktreesDir), "--git-dir", filepath.Join(filepath.Dir(cfg.WorktreesDir), "bare.git"), "log", "-1", "--format=%s"); out != "wiki: Initial commit" {
+		t.Fatalf("nothing should have been pushed, upstream head is %q", out)
+	}
+}

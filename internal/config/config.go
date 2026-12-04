@@ -36,6 +36,10 @@ const FileName = ".kb.json"
 // DefaultMaxFileBytes is the default per-file size limit (1 MiB).
 const DefaultMaxFileBytes int64 = 1 << 20
 
+// MaxAllowedFileBytes is the largest max_file_bytes accepted (1 GiB). Files are read
+// into memory to be checked, so the limit has to stay reasonable.
+const MaxAllowedFileBytes int64 = 1 << 30
+
 // TrailerCommandTimeout bounds how long a trailer command may run. It is a
 // variable so tests can shorten it.
 var TrailerCommandTimeout = 5 * time.Second
@@ -268,8 +272,8 @@ func (w Wiki) validate() error {
 			return fmt.Errorf("naming.uppercase_allowed: %q must be a plain file name", n)
 		}
 	}
-	if w.MaxFileBytes <= 0 {
-		return fmt.Errorf("max_file_bytes must be positive")
+	if w.MaxFileBytes <= 0 || w.MaxFileBytes > MaxAllowedFileBytes {
+		return fmt.Errorf("max_file_bytes must be between 1 and %d", MaxAllowedFileBytes)
 	}
 	return nil
 }

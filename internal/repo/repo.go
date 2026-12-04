@@ -1049,7 +1049,7 @@ func rebasePushCleanup(cfg Config, wtPath string, session kbSession) (FinishResu
 // Trailers are checked against the session rather than the current environment, so a
 // `kb finish --continue` from another shell is judged by the rules the commit was made under.
 func validateOutgoingCommit(cfg Config, wtPath string, session kbSession) error {
-	wcfg, err := cfg.WikiConfig(wtPath)
+	wcfg, err := committedWikiConfig(wtPath)
 	if err != nil {
 		return err
 	}
@@ -1097,6 +1097,29 @@ func validateOutgoingCommit(cfg Config, wtPath string, session kbSession) error 
 		}
 	}
 	return nil
+}
+
+// committedWikiConfig loads the rules from .kb.json as committed at HEAD (defaults if it
+// isn't there), so local index tricks such as skip-worktree can't make the outgoing
+// commit pass under rules it doesn't contain.
+func committedWikiConfig(wtPath string) (config.Wiki, error) {
+	out, stderr, err := runGit(wtPath, "ls-tree", "HEAD", "--", config.FileName)
+	if err != nil {
+		return config.Wiki{}, fmt.Errorf("git ls-tree HEAD %s: %w (%s)", config.FileName, err, strings.TrimSpace(stderr))
+	}
+	// Output is "<mode> <type> <object>\t<path>", or empty if the file isn't committed.
+	fields := strings.Fields(out)
+	if len(fields) == 0 {
+		return config.DefaultWiki(), nil
+	}
+	if len(fields) < 2 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+		return config.Wiki{}, fmt.Errorf("committed %s must be a regular file", config.FileName)
+	}
+	data, stderr, err := runGit(wtPath, "show", "HEAD:"+config.FileName)
+	if err != nil {
+		return config.Wiki{}, fmt.Errorf("git show HEAD:%s: %w (%s)", config.FileName, err, strings.TrimSpace(stderr))
+	}
+	return config.ParseWiki([]byte(data), "HEAD:"+config.FileName)
 }
 
 func parseFullCommitMessage(raw string) (subject, body string, trailers map[string]string) {

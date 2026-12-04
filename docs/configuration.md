@@ -53,7 +53,7 @@ Unknown keys are an error, so typos don't go unnoticed.
 
 `.kb.json` sits at the wiki root. Every field is optional; a field you leave out keeps its default, and a field you set replaces the default entirely (lists and maps are not merged). A wiki without `.kb.json` uses all the defaults. `kb init` writes a `.kb.json` with every default spelled out.
 
-`kb` reads `.kb.json` from the tree it is checking: `kb finish` uses the copy in the worktree, so a change to the rules is validated by the rules it introduces, and the change shows up in the work log like any other. A `.kb.json` that Git ignores is an error, because its rules would apply on one machine but never reach the committed wiki.
+`kb` reads `.kb.json` from the tree it is checking: `kb finish` uses the copy in the worktree, so a change to the rules is validated by the rules it introduces, and the change shows up in the work log like any other. A `.kb.json` that Git ignores is an error, because its rules would apply on one machine but never reach the committed wiki. The final check before pushing reads `.kb.json` from the commit itself.
 
 The defaults:
 
@@ -117,7 +117,7 @@ Top-level folders that skip two checks: the orphan check (every file must be lin
 
 ### `max_file_bytes`
 
-The largest file the wiki accepts, in bytes. Files are checked before `kb finish` stages anything, so an oversized file never enters Git's object store.
+The largest file the wiki accepts, in bytes, up to 1 GiB (files are read into memory to be checked). Files are checked before `kb finish` stages anything, so an oversized file never enters Git's object store.
 
 ### `hints`
 
