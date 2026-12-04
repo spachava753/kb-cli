@@ -1,0 +1,130 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestParseWikiKeepsDefaultsForMissingFields(t *testing.T) {
+	w, err := ParseWiki([]byte(`{"ride_along_files": ["README.md", "tasks.md"], "naming": {"exempt_dirs": ["tools"]}}`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := DefaultWiki()
+	if !reflect.DeepEqual(w.RootScopes, def.RootScopes) {
+		t.Errorf("root scopes = %v, want defaults", w.RootScopes)
+	}
+	if !reflect.DeepEqual(w.RideAlongFiles, []string{"README.md", "tasks.md"}) {
+		t.Errorf("ride along = %v", w.RideAlongFiles)
+	}
+	if !w.Naming.Enabled || !reflect.DeepEqual(w.Naming.UppercaseAllowed, def.Naming.UppercaseAllowed) || !reflect.DeepEqual(w.Naming.ExemptDirs, []string{"tools"}) {
+		t.Errorf("naming = %+v", w.Naming)
+	}
+	if w.MaxFileBytes != DefaultMaxFileBytes || w.Hints != def.Hints {
+		t.Errorf("size/hints changed: %d %+v", w.MaxFileBytes, w.Hints)
+	}
+}
+
+func TestParseWikiReplacesRootScopesInsteadOfMerging(t *testing.T) {
+	w, err := ParseWiki([]byte(`{"root_scopes": {"tasks": ["tasks.md"]}}`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.RootScopes["wiki"]; ok || len(w.RootScopes) != 1 {
+		t.Fatalf("root scopes = %v, want only tasks", w.RootScopes)
+	}
+	w, err = ParseWiki([]byte(`{"root_scopes": {}, "naming": {"enabled": false}}`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.RootScopes) != 0 || w.Naming.Enabled {
+		t.Fatalf("got %+v", w)
+	}
+}
+
+func TestParseWikiRejectsBadConfig(t *testing.T) {
+	for _, tc := range []struct{ json, want string }{
+		{`{"root_scope": {}}`, `unknown field "root_scope"`},
+		{`{"root_scopes": {"Tasks": ["tasks.md"]}}`, "root scope name"},
+		{`{"root_scopes": {"tasks": []}}`, "has no file patterns"},
+		{`{"root_scopes": {"tasks": ["notes/tasks.md"]}}`, "root-level files only"},
+		{`{"ride_along_files": ["["]}`, "bad pattern"},
+		{`{"index_exempt_dirs": ["a/b"]}`, "top-level folder"},
+		{`{"max_file_bytes": 0}`, "must be positive"},
+		{`{"trailers": [{"key": "Agent", "env": "X"}]}`, "written by kb itself"},
+		{`{"trailers": [{"key": "Bad Key", "env": "X"}]}`, "trailer key"},
+		{`{"trailers": [{"key": "A"}]}`, "needs env or command"},
+		{`{"trailers": [{"key": "A", "env": "X"}, {"key": "a", "env": "Y"}]}`, "more than once"},
+		{`{"trailers": [{"key": "A", "command": ["sh", "-c", "id"]}]}`, "only allowed in the user config"},
+		{`{} {}`, "unexpected data"},
+	} {
+		if _, err := ParseWiki([]byte(tc.json), "test"); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("ParseWiki(%s): err=%v, want %q", tc.json, err, tc.want)
+		}
+	}
+}
+
+func TestLoadWikiMissingFileUsesDefaults(t *testing.T) {
+	w, err := LoadWiki(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(w, DefaultWiki()) {
+		t.Fatalf("got %+v", w)
+	}
+}
+
+func TestLoadUserAllowsCommandTrailers(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(`{"repo": "~/notes", "remote": "home", "trailers": [{"key": "Session-Title", "command": ["my-agent", "title"], "when_env": "SESSION_ID", "required": true}]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	u, err := LoadUser(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Repo != "~/notes" || u.Remote != "home" || len(u.Trailers) != 1 || u.Trailers[0].Command[0] != "my-agent" {
+		t.Fatalf("got %+v", u)
+	}
+	if _, err := LoadUser(filepath.Join(t.TempDir(), "missing.json")); err != nil {
+		t.Fatalf("missing user config should not be an error: %v", err)
+	}
+}
+
+func TestWithUserTrailersOverridesByKey(t *testing.T) {
+	w := DefaultWiki()
+	w.Trailers = []Trailer{{Key: "Session", Env: "A"}, {Key: "Title", Env: "B"}}
+	got := w.WithUserTrailers([]Trailer{{Key: "title", Command: []string{"x"}}})
+	if len(got.Trailers) != 2 || got.Trailers[0].Key != "Session" || got.Trailers[1].Key != "title" {
+		t.Fatalf("got %+v", got.Trailers)
+	}
+	if len(w.Trailers) != 2 || w.Trailers[1].Key != "Title" {
+		t.Fatalf("original modified: %+v", w.Trailers)
+	}
+}
+
+func TestTrailerResolveAndApplies(t *testing.T) {
+	env := map[string]string{"SID": "s1", "MULTI": "first\nsecond"}
+	getenv := func(k string) string { return env[k] }
+	if !(Trailer{WhenEnv: "SID"}).Applies(getenv) || (Trailer{WhenEnv: "NOPE"}).Applies(getenv) {
+		t.Fatal("Applies wrong")
+	}
+	if v, _ := (Trailer{Env: "MULTI"}).Resolve(getenv); v != "first" {
+		t.Fatalf("multi-line env value resolved to %q", v)
+	}
+	if v, err := (Trailer{Env: "NOPE"}).Resolve(getenv); v != "" || err != nil {
+		t.Fatalf("got %q %v", v, err)
+	}
+	if got := (Trailer{LogFormat: "session:{value}"}).FormatLog("s1"); got != "session:s1" {
+		t.Fatalf("FormatLog = %q", got)
+	}
+}
+
+func TestMatchRoot(t *testing.T) {
+	if !MatchRoot([]string{"*"}, "tasks.md") || MatchRoot([]string{"*"}, "a/tasks.md") || !MatchRoot([]string{"*.md"}, "x.md") || MatchRoot([]string{"README.md"}, "x.md") {
+		t.Fatal("MatchRoot wrong")
+	}
+}

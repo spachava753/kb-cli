@@ -1,0 +1,930 @@
+package repo
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/spachava753/kb-cli/internal/config"
+)
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test User",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test User",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeTestFile(t *testing.T, dir, rel, content string) {
+	t.Helper()
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clearSessionEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("TEST_SESSION_ID", "")
+	t.Setenv("TEST_PROJECT_ID", "")
+	t.Setenv("TEST_SESSION_TITLE", "")
+	t.Setenv("KB_AGENT", "")
+}
+
+// testWikiConfig gives the test wiki closed root scopes for tasks.md and root meta files,
+// lets tasks.md ride along with folder commits, and adds session trailers taken from
+// TEST_* environment variables (the way an agent host can tag commits with its session).
+const testWikiConfig = `{
+  "root_scopes": {
+    "tasks": ["tasks.md"],
+    "wiki": ["AGENTS.md", "README.md", ".gitignore", ".kb.json"]
+  },
+  "ride_along_files": ["README.md", "tasks.md"],
+  "trailers": [
+    {"key": "Session", "env": "TEST_SESSION_ID", "log_format": "session:{value}"},
+    {"key": "Session-Project", "env": "TEST_PROJECT_ID", "when_env": "TEST_SESSION_ID", "required": true},
+    {"key": "Session-Title", "env": "TEST_SESSION_TITLE", "when_env": "TEST_SESSION_ID", "required": true}
+  ]
+}
+`
+
+func setupTestRepo(t *testing.T) (Config, string) {
+	t.Helper()
+	clearSessionEnv(t)
+	base := t.TempDir()
+	bareDir := filepath.Join(base, "bare.git")
+	repoDir := filepath.Join(base, "kb")
+	wtDir := filepath.Join(base, "worktrees")
+
+	if err := os.MkdirAll(bareDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, bareDir, "init", "--bare", "-b", "main")
+
+	if err := os.MkdirAll(repoDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repoDir, "init", "-b", "main")
+	mustGit(t, repoDir, "config", "user.name", "Test User")
+	mustGit(t, repoDir, "config", "user.email", "test@example.com")
+	mustGit(t, repoDir, "remote", "add", "origin", bareDir)
+
+	writeTestFile(t, repoDir, "README.md", "# Wiki\n\n- [Travel](travel/README.md)\n- [Finances](finances/README.md)\n- [Tasks](tasks.md)\n")
+	writeTestFile(t, repoDir, "AGENTS.md", "# Agents\n")
+	writeTestFile(t, repoDir, ".kb.json", testWikiConfig)
+	writeTestFile(t, repoDir, "tasks.md", "# Tasks\n\n- [ ] Initial item\n")
+	writeTestFile(t, repoDir, "travel/README.md", "# Travel\n")
+	writeTestFile(t, repoDir, "finances/README.md", "# Finances\n\n- [Budget](budget.md)\n")
+	writeTestFile(t, repoDir, "finances/budget.md", "# Budget\n\nInitial numbers.\n")
+
+	mustGit(t, repoDir, "add", "-A")
+	mustGit(t, repoDir, "commit", "-m", "wiki: Initial commit")
+	mustGit(t, repoDir, "push", "-u", "origin", "main")
+
+	return Config{
+		RepoDir:      repoDir,
+		WorktreesDir: wtDir,
+		Remote:       "origin",
+		Branch:       "main",
+	}, bareDir
+}
+
+func TestBeginFinishSyncAndLog(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	t.Setenv("TEST_SESSION_ID", "sess_test123")
+	t.Setenv("TEST_PROJECT_ID", "proj_wiki")
+	t.Setenv("TEST_SESSION_TITLE", "Add flight notes")
+
+	wt, err := Begin(cfg, "add-flight-note")
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	writeTestFile(t, wt, "travel/flights.md", "# Flights\n\nBook early.\n")
+	writeTestFile(t, wt, "travel/README.md", "# Travel\n\n- [Flights](flights.md)\n")
+
+	res, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "travel",
+		Summary:  "Add flights note",
+		Why:      "Captured airline booking notes for upcoming trip.",
+		Agent:    "TestAgent",
+	})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if res.CommitHash == "" || res.AlreadyApplied {
+		t.Fatalf("unexpected FinishResult: %+v", res)
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree %s to be deleted", wt)
+	}
+
+	data, err := os.ReadFile(filepath.Join(cfg.RepoDir, "travel/flights.md"))
+	if err != nil || !strings.Contains(string(data), "Book early.") {
+		t.Fatalf("expected main checkout to be synced with flights.md, err=%v", err)
+	}
+
+	entries, err := Log(cfg, LogOptions{Area: "travel", Trailers: map[string]string{"session": "sess_test123"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Subject != "travel: Add flights note" || entries[0].Agent != "TestAgent" ||
+		entries[0].Trailer("Session-Title") != "Add flight notes" || entries[0].Trailer("Session-Project") != "proj_wiki" {
+		t.Fatalf("unexpected log entries: %+v", entries)
+	}
+	if entries, err := Log(cfg, LogOptions{Trailers: map[string]string{"Session": "other"}}); err != nil || len(entries) != 0 {
+		t.Fatalf("expected no entries for another session, got %+v (err=%v)", entries, err)
+	}
+}
+
+func TestParallelFinishRebaseRetry(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+
+	wt1, err := Begin(cfg, "agent-travel")
+	if err != nil {
+		t.Fatalf("Begin 1: %v", err)
+	}
+	wt2, err := Begin(cfg, "agent-finances")
+	if err != nil {
+		t.Fatalf("Begin 2: %v", err)
+	}
+
+	writeTestFile(t, wt1, "travel/trip.md", "# Trip\n\nNotes.\n")
+	writeTestFile(t, wt1, "travel/README.md", "# Travel\n\n- [Trip](trip.md)\n")
+
+	writeTestFile(t, wt2, "finances/taxes.md", "# Taxes\n\nNumbers.\n")
+	writeTestFile(t, wt2, "finances/README.md", "# Finances\n\n- [Budget](budget.md)\n- [Taxes](taxes.md)\n")
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errs[0] = Finish(cfg, FinishOptions{
+			Worktree: wt1,
+			Area:     "travel",
+			Summary:  "Add trip note",
+			Why:      "Recorded travel plan in parallel with another agent.",
+			Agent:    "Agent1",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, errs[1] = Finish(cfg, FinishOptions{
+			Worktree: wt2,
+			Area:     "finances",
+			Summary:  "Add taxes note",
+			Why:      "Recorded tax numbers in parallel with another agent.",
+			Agent:    "Agent2",
+		})
+	}()
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("parallel agent %d failed: %v", i+1, err)
+		}
+	}
+
+	if _, err := Sync(cfg); err != nil {
+		t.Fatalf("final Sync: %v", err)
+	}
+	for _, rel := range []string{"travel/trip.md", "finances/taxes.md"} {
+		if _, err := os.Stat(filepath.Join(cfg.RepoDir, rel)); err != nil {
+			t.Fatalf("expected %s to exist in main checkout after parallel finish: %v", rel, err)
+		}
+	}
+}
+
+// Regression for post-rebase semantic breakage: Agent B deletes finances/budget.md while
+// Agent A adds a link to finances/budget.md. Both pass alone and rebase cleanly,
+// but Agent A's push MUST fail post-rebase CheckRepo and allow fixing with --continue.
+func TestPostRebaseCheckBlocksBrokenCrossAgentLink(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+
+	wtA, err := Begin(cfg, "link-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtB, err := Begin(cfg, "delete-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent B deletes finances/budget.md and its link in finances/README.md, then pushes.
+	if err := os.Remove(filepath.Join(wtB, "finances/budget.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB, "finances/README.md", "# Finances\n")
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wtB,
+		Area:     "finances",
+		Summary:  "Remove obsolete budget page",
+		Why:      "Removed obsolete budget draft and its index link.",
+		Agent:    "AgentB",
+	}); err != nil {
+		t.Fatalf("Agent B finish failed: %v", err)
+	}
+
+	// Agent A adds a travel note linking to ../finances/budget.md (valid in A's base, broken after rebase).
+	writeTestFile(t, wtA, "travel/trip.md", "# Trip\n\nSee [budget](../finances/budget.md).\n")
+	writeTestFile(t, wtA, "travel/README.md", "# Travel\n\n- [Trip](trip.md)\n")
+
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wtA,
+		Area:     "travel",
+		Summary:  "Add trip note linking to budget",
+		Why:      "Added travel note referencing the budget page.",
+		Agent:    "AgentA",
+	})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected post-rebase ValidationError, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "broken relative link") {
+		t.Fatalf("expected broken relative link error, got: %v", err)
+	}
+	// Worktree must still be preserved for fixing via --continue.
+	if _, statErr := os.Stat(wtA); statErr != nil {
+		t.Fatalf("expected wtA to remain after post-rebase check failure: %v", statErr)
+	}
+
+	// Fix the broken link and complete with --continue.
+	writeTestFile(t, wtA, "travel/trip.md", "# Trip\n\nSee [finances](../finances/README.md).\n")
+	res, err := Finish(cfg, FinishOptions{
+		Worktree: wtA,
+		Continue: true,
+	})
+	if err != nil {
+		t.Fatalf("Finish --continue after fixing post-rebase error failed: %v", err)
+	}
+	if res.CommitHash == "" {
+		t.Fatal("expected commit hash after fixing post-rebase error")
+	}
+}
+
+func TestWorktreeOwnershipAndContinueGuards(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+
+	// 1. Unmanaged linked worktree of the SAME repo must be rejected by Abort and Finish.
+	unmanagedWT := filepath.Join(t.TempDir(), "human-wt")
+	mustGit(t, cfg.RepoDir, "worktree", "add", "-b", "human-branch", unmanagedWT, "main")
+	writeTestFile(t, unmanagedWT, "tasks.md", "# Tasks\n\n- [ ] Human WIP\n")
+
+	if err := Abort(cfg, unmanagedWT); err == nil || !strings.Contains(err.Error(), "kb begin") {
+		t.Fatalf("expected Abort to reject unmanaged worktree, got: %v", err)
+	}
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: unmanagedWT,
+		Area:     "tasks",
+		Summary:  "Try unmanaged",
+		Why:      "Should be rejected because worktree is unmanaged.",
+		Agent:    "TestAgent",
+	}); err == nil || !strings.Contains(err.Error(), "kb begin") {
+		t.Fatalf("expected Finish to reject unmanaged worktree, got: %v", err)
+	}
+
+	// 2. Linked worktree of a FOREIGN git repo must be rejected without mutating it.
+	foreignRepo := filepath.Join(t.TempDir(), "foreign")
+	if err := os.MkdirAll(foreignRepo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, foreignRepo, "init", "-b", "main")
+	mustGit(t, foreignRepo, "config", "user.name", "Test User")
+	mustGit(t, foreignRepo, "config", "user.email", "test@example.com")
+	writeTestFile(t, foreignRepo, "a.txt", "hello\n")
+	mustGit(t, foreignRepo, "add", "-A")
+	mustGit(t, foreignRepo, "commit", "-m", "init")
+	foreignWT := filepath.Join(t.TempDir(), "foreign-wt")
+	mustGit(t, foreignRepo, "worktree", "add", "--detach", foreignWT, "HEAD")
+	writeTestFile(t, foreignWT, "dirty.txt", "untouched\n")
+
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: foreignWT,
+		Area:     "tasks",
+		Summary:  "Try foreign",
+		Why:      "Should fail before touching foreign repo.",
+		Agent:    "TestAgent",
+	}); err == nil || !strings.Contains(err.Error(), "different git repository") {
+		t.Fatalf("expected Finish to reject foreign worktree, got: %v", err)
+	}
+	// Verify foreign worktree's untracked file was NOT staged.
+	cached := mustGit(t, foreignWT, "diff", "--cached", "--name-only")
+	if cached != "" {
+		t.Fatalf("foreign worktree staging area was mutated: %q", cached)
+	}
+
+	// 3. --continue on a fresh `kb begin` worktree with manual commit must be rejected.
+	wt, err := Begin(cfg, "manual-commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Sneaky manual commit\n")
+	mustGit(t, wt, "add", "-A")
+	mustGit(t, wt, "commit", "-m", "bad unformatted commit")
+
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt, Continue: true}); err == nil || !strings.Contains(err.Error(), "no pending") {
+		t.Fatalf("expected --continue without pending session to fail, got: %v", err)
+	}
+}
+
+func TestParallelNoOpReportsAlreadyApplied(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt1, err := Begin(cfg, "dup-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2, err := Begin(cfg, "dup-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	content := "# Tasks\n\n- [ ] Initial item\n- [ ] Identical task\n"
+	writeTestFile(t, wt1, "tasks.md", content)
+	writeTestFile(t, wt2, "tasks.md", content)
+
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt1,
+		Area:     "tasks",
+		Summary:  "Add identical task",
+		Why:      "Agent 1 adds the task first.",
+		Agent:    "Agent1",
+	}); err != nil {
+		t.Fatalf("wt1 finish: %v", err)
+	}
+
+	res2, err := Finish(cfg, FinishOptions{
+		Worktree: wt2,
+		Area:     "tasks",
+		Summary:  "Add identical task",
+		Why:      "Agent 2 makes the exact same edit.",
+		Agent:    "Agent2",
+	})
+	if err != nil {
+		t.Fatalf("wt2 finish: %v", err)
+	}
+	if !res2.AlreadyApplied || res2.CommitHash != "" {
+		t.Fatalf("expected AlreadyApplied=true and empty CommitHash, got: %+v", res2)
+	}
+}
+
+func TestRequiredAttributionTrailers(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "missing-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] New task\n")
+
+	// Missing --agent must fail.
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add new task",
+		Why:      "Testing that missing Agent trailer is rejected.",
+	}); err == nil || !strings.Contains(err.Error(), "--agent") {
+		t.Fatalf("expected missing --agent validation failure, got: %v", err)
+	}
+
+	// When the session env var is set, the required session trailers must resolve.
+	t.Setenv("TEST_SESSION_ID", "sess_abc")
+	t.Setenv("TEST_PROJECT_ID", "proj_wiki")
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add new task",
+		Why:      "Testing that a missing required trailer blocks commit.",
+		Agent:    "TestAgent",
+	}); err == nil || !strings.Contains(err.Error(), "required Session-Title trailer has no value ($TEST_SESSION_TITLE is empty)") {
+		t.Fatalf("expected Session-Title error, got: %v", err)
+	}
+
+	// A user-config trailer whose command fails must also block the commit.
+	cfg.UserTrailers = []config.Trailer{{Key: "Session-Title", Env: "TEST_SESSION_TITLE", Command: []string{"/nonexistent/session-title"}, WhenEnv: "TEST_SESSION_ID", Required: true}}
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add new task",
+		Why:      "Testing that a failing trailer command blocks commit.",
+		Agent:    "TestAgent",
+	}); err == nil || !strings.Contains(err.Error(), "/nonexistent/session-title") {
+		t.Fatalf("expected trailer command error, got: %v", err)
+	}
+
+	// A working command supplies the value.
+	cfg.UserTrailers[0].Command = []string{"sh", "-c", "printf '\\n  Title from command  \\nsecond line\\n'"}
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add new task",
+		Why:      "Testing that a trailer command supplies the value.",
+		Agent:    "TestAgent",
+	}); err != nil {
+		t.Fatalf("Finish with command trailer: %v", err)
+	}
+	entries, err := Log(cfg, LogOptions{Limit: 1})
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("Log: %v %+v", err, entries)
+	}
+	if got := entries[0].Trailer("Session-Title"); got != "Title from command" {
+		t.Fatalf("Session-Title = %q, want %q", got, "Title from command")
+	}
+	if got := entries[0].Trailer("Session"); got != "sess_abc" {
+		t.Fatalf("Session = %q", got)
+	}
+}
+
+func TestNoTrailersConfiguredOutsideSession(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	// Without TEST_SESSION_ID the conditional trailers don't apply and the commit
+	// carries only the Agent trailer.
+	wt, err := Begin(cfg, "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Plain task\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt, Area: "tasks", Summary: "Add plain task", Why: "Testing commits made outside any agent session.", Agent: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	msg := mustGit(t, cfg.RepoDir, "log", "-1", "--format=%B")
+	if strings.Contains(msg, "Session") || !strings.HasSuffix(msg, "Agent: human") {
+		t.Fatalf("unexpected commit message:\n%s", msg)
+	}
+}
+
+func TestSyncAheadReportsSkippedAndPreservesCommit(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	writeTestFile(t, cfg.RepoDir, "tasks.md", "# Tasks\n\n- [ ] Local human commit\n")
+	mustGit(t, cfg.RepoDir, "add", "tasks.md")
+	mustGit(t, cfg.RepoDir, "commit", "-m", "tasks: Local human commit")
+	beforeHead := mustGit(t, cfg.RepoDir, "rev-parse", "HEAD")
+
+	res, err := Sync(cfg)
+	if err != nil {
+		t.Fatalf("Sync error: %v", err)
+	}
+	if res.Synced || !res.Skipped || !strings.Contains(res.Reason, "ahead") {
+		t.Fatalf("expected Skipped (ahead), got: %+v", res)
+	}
+	afterHead := mustGit(t, cfg.RepoDir, "rev-parse", "HEAD")
+	if afterHead != beforeHead {
+		t.Fatalf("expected local commit to be preserved (%s != %s)", afterHead, beforeHead)
+	}
+}
+
+func TestWatchRespectsContextCancel(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var buf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- Watch(ctx, cfg, 5*time.Second, &buf)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Watch returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Watch did not stop promptly on context cancel")
+	}
+}
+
+func TestRebaseConflictAndContinue(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+
+	wt1, err := Begin(cfg, "task-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2, err := Begin(cfg, "task-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFile(t, wt1, "tasks.md", "# Tasks\n\n- [ ] Task from agent 1\n")
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt1,
+		Area:     "tasks",
+		Summary:  "Replace task from agent 1",
+		Why:      "Updated the first task line from agent 1.",
+		Agent:    "Agent1",
+	}); err != nil {
+		t.Fatalf("agent 1 finish: %v", err)
+	}
+
+	writeTestFile(t, wt2, "tasks.md", "# Tasks\n\n- [ ] Task from agent 2\n")
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wt2,
+		Area:     "tasks",
+		Summary:  "Replace task from agent 2",
+		Why:      "Updated the exact same task line from agent 2.",
+		Agent:    "Agent2",
+	})
+	var conflictErr *RebaseConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected RebaseConflictError, got %v", err)
+	}
+
+	// Staging an out-of-scope file during conflict resolution must fail BEFORE ending rebase.
+	writeTestFile(t, wt2, "tasks.md", "# Tasks\n\n- [ ] Task from agent 1\n- [ ] Task from agent 2\n")
+	writeTestFile(t, wt2, "travel/sneaky.md", "# Sneaky\n")
+	mustGit(t, wt2, "add", "tasks.md", "travel/sneaky.md")
+
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt2, Continue: true}); err == nil || !strings.Contains(err.Error(), "may only change root-level files matching tasks.md") {
+		t.Fatalf("expected out-of-scope validation failure during --continue, got: %v", err)
+	}
+	// Rebase must still be in progress after the failed validation.
+	if !isRebaseInProgress(wt2) {
+		t.Fatal("expected rebase to remain paused after validation failure during --continue")
+	}
+
+	// Remove out-of-scope file and finish cleanly.
+	mustGit(t, wt2, "rm", "-f", "travel/sneaky.md")
+	res, err := Finish(cfg, FinishOptions{
+		Worktree: wt2,
+		Continue: true,
+	})
+	if err != nil {
+		t.Fatalf("Finish --continue failed: %v", err)
+	}
+	if res.CommitHash == "" {
+		t.Fatal("expected commit hash after continue")
+	}
+
+	data, err := os.ReadFile(filepath.Join(cfg.RepoDir, "tasks.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "Task from agent 1") || !strings.Contains(string(data), "Task from agent 2") {
+		t.Fatalf("expected both tasks after conflict resolution, got:\n%s", string(data))
+	}
+}
+
+func TestIsNonFastForwardNarrow(t *testing.T) {
+	if isNonFastForward("error: failed to push some refs to 'home'\nremote: permission denied") {
+		t.Fatal("generic 'failed to push some refs' must not be treated as retryable contention")
+	}
+	if !isNonFastForward("! [rejected] HEAD -> main (non-fast-forward)") {
+		t.Fatal("expected non-fast-forward rejection to be retryable")
+	}
+}
+
+// Regression: if upstream adds the same change AND later reverts it,
+// Agent A's commit must NOT be silently dropped as "already applied".
+func TestParallelRevertedUpstreamStillApplies(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wtA, err := Begin(cfg, "add-task-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	added := "# Tasks\n\n- [ ] Initial item\n- [ ] Re-added task\n"
+	orig := "# Tasks\n\n- [ ] Initial item\n"
+
+	// Agent B adds the same task, then reverts it in a second commit on origin/main.
+	wtB1, err := Begin(cfg, "add-task-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB1, "tasks.md", added)
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wtB1,
+		Area:     "tasks",
+		Summary:  "Add task temporarily",
+		Why:      "Added task before reverting it in the next commit.",
+		Agent:    "AgentB",
+	}); err != nil {
+		t.Fatalf("wtB1 finish: %v", err)
+	}
+
+	wtB2, err := Begin(cfg, "revert-task-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB2, "tasks.md", orig)
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wtB2,
+		Area:     "tasks",
+		Summary:  "Revert temporary task",
+		Why:      "Reverted the temporary task addition on origin/main.",
+		Agent:    "AgentB",
+	}); err != nil {
+		t.Fatalf("wtB2 finish: %v", err)
+	}
+
+	// Agent A now finishes its addition; it MUST be reapplied, not dropped.
+	writeTestFile(t, wtA, "tasks.md", added)
+	resA, err := Finish(cfg, FinishOptions{
+		Worktree: wtA,
+		Area:     "tasks",
+		Summary:  "Add task from agent A",
+		Why:      "Independently added the task that upstream had added and reverted.",
+		Agent:    "AgentA",
+	})
+	if err != nil {
+		t.Fatalf("wtA finish failed: %v", err)
+	}
+	if resA.AlreadyApplied || resA.CommitHash == "" {
+		t.Fatalf("expected commit to apply (not AlreadyApplied), got: %+v", resA)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.RepoDir, "tasks.md"))
+	if err != nil || !strings.Contains(string(data), "Re-added task") {
+		t.Fatalf("expected Re-added task to be present on main, got: %q (err=%v)", string(data), err)
+	}
+}
+
+// Regression: interrupted Finish after writing PendingCommit but before git commit
+// must reconcile cleanly on retry.
+func TestInterruptedBeforeCommitReconciles(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "crash-before-commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Recovered task\n")
+
+	// Simulate crash right after persisting PendingCommit=true, before git commit ran.
+	sess, err := readSession(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.PendingCommit = true
+	sess.Area = "tasks"
+	sess.Summary = "Recover after interruption"
+	sess.Why = "Simulated crash between writing session metadata and git commit."
+	sess.Agent = "TestAgent"
+	if err := writeSession(wt, sess); err != nil {
+		t.Fatal(err)
+	}
+
+	// --continue tells caller to re-run ordinary finish since no commit was created yet.
+	if _, err := Finish(cfg, FinishOptions{Worktree: wt, Continue: true}); err == nil || !strings.Contains(err.Error(), "interrupted before commit") {
+		t.Fatalf("expected interrupted-before-commit guidance from --continue, got: %v", err)
+	}
+
+	// Re-running ordinary Finish reconciles and succeeds cleanly.
+	res, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Recover after interruption",
+		Why:      "Simulated crash between writing session metadata and git commit.",
+		Agent:    "TestAgent",
+	})
+	if err != nil {
+		t.Fatalf("retry Finish after pre-commit crash failed: %v", err)
+	}
+	if res.CommitHash == "" {
+		t.Fatal("expected commit hash")
+	}
+}
+
+// Regression: oversized (over the size limit) and secret files must be rejected BEFORE `git add -A` stages them.
+func TestPreflightRejectsSecretAndLargeFileBeforeStaging(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "preflight-safety")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+
+	secret := "TOKEN=" + "ghp_" + "1234567890abcdefghij123456\n"
+	writeTestFile(t, wt, "travel/.env", secret)
+
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "travel",
+		Summary:  "Accidental secret file",
+		Why:      "Testing preflight rejects secret before staging.",
+		Agent:    "TestAgent",
+	})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError for secret, got: %v", err)
+	}
+	if cached := mustGit(t, wt, "diff", "--cached", "--name-only"); cached != "" {
+		t.Fatalf("expected nothing staged when secret preflight fails, got: %q", cached)
+	}
+
+	// Now remove secret and drop an oversized (over the size limit) file; preflight must reject before staging.
+	if err := os.Remove(filepath.Join(wt, "travel/.env")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "travel/huge.bin", strings.Repeat("x", (1<<20)+10))
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "travel",
+		Summary:  "Accidental large attachment",
+		Why:      "Testing preflight rejects >1 MiB file before staging.",
+		Agent:    "TestAgent",
+	})
+	if !errors.As(err, &valErr) || !strings.Contains(err.Error(), "limit is 1048576 bytes") {
+		t.Fatalf("expected size-limit ValidationError, got: %v", err)
+	}
+	if cached := mustGit(t, wt, "diff", "--cached", "--name-only"); cached != "" {
+		t.Fatalf("expected nothing staged when size preflight fails, got: %q", cached)
+	}
+}
+
+// Regression: a --why body line starting with `Agent:` must be preserved verbatim
+// through both Finish outgoing validation and Log output.
+func TestWhyStartingWithTrailerKeyPreserved(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "why-agent-prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Confirm receipt\n")
+
+	why := "Agent: Confirmed the booking against the receipt."
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add booking confirmation task",
+		Why:      why,
+		Agent:    "RealAgent",
+	}); err != nil {
+		t.Fatalf("Finish failed when --why starts with 'Agent:': %v", err)
+	}
+
+	entries, err := Log(cfg, LogOptions{Area: "tasks", Limit: 5})
+	if err != nil {
+		t.Fatalf("Log: %v", err)
+	}
+	if len(entries) == 0 || entries[0].Body != why || entries[0].Agent != "RealAgent" {
+		t.Fatalf("expected body=%q agent=RealAgent, got: %+v", why, entries)
+	}
+}
+
+// Regression: context cancellation while another holder owns kb-sync.lock
+// AND while a subprocess spawns a background helper keeping stdout open.
+func TestLockAndSubprocessRespectContextCancel(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+
+	// 1. Hold kb-sync.lock from an open file descriptor and confirm withSyncLockContext times out cleanly.
+	commonDir, err := gitCommonDir(cfg.RepoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(filepath.Join(commonDir, "kb-sync.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = withSyncLockContext(ctx, cfg.RepoDir, func() error { return nil })
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded waiting on lock, got: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("lock cancellation took too long: %v", time.Since(start))
+	}
+
+	// 2. Spawn a git alias that forks a background sleep retaining stdout and confirm runGitContext terminates promptly.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel2()
+	start2 := time.Now()
+	_, _, err = runGitContext(ctx2, cfg.RepoDir, nil, "-c", "alias.hang=!sh -c 'sleep 30 & wait'", "hang")
+	if err == nil {
+		t.Fatal("expected canceled git subprocess to return error")
+	}
+	if time.Since(start2) > 4*time.Second {
+		t.Fatalf("subprocess with lingering child pipe hung past WaitDelay: %v", time.Since(start2))
+	}
+}
+
+// Regression (post-commit hook failure): if `git commit` creates the commit and then
+// exits non-zero (e.g. failing post-commit hook or timeout), session.PendingCommit stays true
+// so `kb finish --continue` reconciles and pushes cleanly.
+func TestPostCommitHookErrorRecoversViaContinue(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "post-commit-hook-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Hook test item\n")
+
+	// Install a post-commit hook that terminates its parent `git commit` process AFTER Git has
+	// already written the commit (simulating a post-commit timeout/signal kill).
+	hooksDir := filepath.Join(t.TempDir(), "hooks")
+	if err := os.MkdirAll(hooksDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	hookPath := filepath.Join(hooksDir, "post-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nkill -TERM $PPID\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, cfg.RepoDir, "config", "core.hooksPath", hooksDir)
+
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "tasks",
+		Summary:  "Add hook test item",
+		Why:      "Testing recovery when post-commit hook fails after commit creation.",
+		Agent:    "TestAgent",
+	})
+	if err == nil || !strings.Contains(err.Error(), "kb finish --continue") {
+		t.Fatalf("expected error directing to --continue after post-commit failure, got: %v", err)
+	}
+
+	// Remove the failing hook and confirm --continue reconciles and pushes cleanly.
+	mustGit(t, cfg.RepoDir, "config", "--unset", "core.hooksPath")
+	res, err := Finish(cfg, FinishOptions{Worktree: wt, Continue: true})
+	if err != nil {
+		t.Fatalf("Finish --continue after post-commit hook error failed: %v", err)
+	}
+	if res.CommitHash == "" {
+		t.Fatal("expected commit hash after --continue")
+	}
+}
+
+// Regression: if a human switches away from `main` to a feature branch during `git fetch`,
+// Sync must detect the branch change after fetch, skip the merge, and leave the feature branch untouched.
+func TestSyncSkipsIfBranchSwitchesDuringFetch(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	baseHead := mustGit(t, cfg.RepoDir, "rev-parse", "HEAD")
+
+	// Push a new commit upstream via a worktree so local main is behind.
+	wt, err := Begin(cfg, "upstream-advance")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Upstream task\n")
+	// Commit & push manually to bare remote without syncing cfg.RepoDir yet.
+	mustGit(t, wt, "add", "-A")
+	mustGit(t, wt, "commit", "-m", "tasks: Advance upstream")
+	mustGit(t, wt, "push", "origin", "HEAD:refs/heads/main")
+	if err := Abort(cfg, wt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure a custom upload-pack wrapper that counts invocations:
+	// - Invocation #1 is `git ls-remote` (do NOT switch yet).
+	// - Invocation #2 is `git fetch` (switch cfg.RepoDir to `feature` during fetch).
+	wrapperDir := t.TempDir()
+	countFile := filepath.Join(wrapperDir, "count")
+	switchedFile := filepath.Join(wrapperDir, "switched")
+	wrapper := filepath.Join(wrapperDir, "upload-pack-switch.sh")
+	script := "#!/bin/sh\n" +
+		"n=0\n" +
+		"if [ -f " + countFile + " ]; then n=$(cat " + countFile + "); fi\n" +
+		"n=$((n + 1))\n" +
+		"echo \"$n\" > " + countFile + "\n" +
+		"if [ \"$n\" -eq 2 ]; then\n" +
+		"  git -C " + cfg.RepoDir + " checkout -q -b feature\n" +
+		"  echo yes > " + switchedFile + "\n" +
+		"fi\n" +
+		"exec git-upload-pack \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, cfg.RepoDir, "config", "remote.origin.uploadpack", wrapper)
+
+	res, err := Sync(cfg)
+	if err != nil {
+		t.Fatalf("Sync error: %v", err)
+	}
+	if _, err := os.Stat(switchedFile); err != nil {
+		t.Fatalf("expected branch switch to happen during the 2nd (fetch) invocation, but marker missing: %v", err)
+	}
+	if res.Synced || !res.Skipped || !strings.Contains(res.Reason, "feature") {
+		t.Fatalf("expected Sync to skip after branch switch during fetch, got: %+v", res)
+	}
+	// Verify `feature` branch was NOT fast-forwarded.
+	if gotHead := mustGit(t, cfg.RepoDir, "rev-parse", "HEAD"); gotHead != baseHead {
+		t.Fatalf("feature branch was erroneously advanced from %s to %s", baseHead, gotHead)
+	}
+}
