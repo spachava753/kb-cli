@@ -285,6 +285,11 @@ type kbSession struct {
 	// TrailerKeys are the configured trailers the commit was created with; the
 	// outgoing commit must still carry them after rebasing.
 	TrailerKeys []string `json:"trailer_keys,omitempty"`
+	// FastForwardFrom and FastForwardTo record a fast-forward of an uncommitted
+	// worktree that is in progress, so an interrupted one can be told apart from a
+	// manual or pending commit on the next run (see reconcileFastForward).
+	FastForwardFrom string `json:"fast_forward_from,omitempty"`
+	FastForwardTo   string `json:"fast_forward_to,omitempty"`
 }
 
 func sessionPath(wtPath string) (string, error) {
@@ -729,6 +734,9 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	if err != nil {
 		return res, err
 	}
+	if _, err := reconcileFastForward(wtPath, &session); err != nil {
+		return res, err
+	}
 
 	if opts.Continue {
 		return finishContinue(cfg, wtPath, session)
@@ -763,18 +771,12 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	// the wiki (and the .kb.json rules) it will actually land on, not the snapshot from
 	// `kb begin`. If the fast-forward isn't possible (for example local edits overlap
 	// upstream changes), validate as-is; the rebase after committing handles the rest.
-	if session.BaseHead == "" || curHead == session.BaseHead {
-		newHead, err := fastForwardUncommitted(cfg, wtPath, curHead)
+	if !session.PendingCommit && (session.BaseHead == "" || curHead == session.BaseHead) {
+		newHead, err := fastForwardUncommitted(cfg, wtPath, curHead, &session)
 		if err != nil {
 			return res, err
 		}
-		if newHead != curHead {
-			curHead = newHead
-			session.BaseHead = newHead
-			if err := writeSession(wtPath, session); err != nil {
-				return res, fmt.Errorf("record new base after fast-forward: %w", err)
-			}
-		}
+		curHead = newHead
 	}
 
 	wcfg, err := cfg.WikiConfig(wtPath)
@@ -860,27 +862,95 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 }
 
 // fastForwardUncommitted fetches upstream and, when the worktree's HEAD is strictly behind
-// it, fast-forwards HEAD while keeping uncommitted edits. It returns the resulting HEAD.
-// A fetch failure is an error; a fast-forward Git refuses (overlapping local edits) is not.
-func fastForwardUncommitted(cfg Config, wtPath, curHead string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultGitTimeout)
-	defer cancel()
-	if err := fetchRemoteLocked(ctx, cfg); err != nil {
+// it and no local edit touches a path upstream changed, fast-forwards HEAD while keeping
+// the uncommitted edits. It returns the resulting HEAD. Overlapping edits are left alone
+// on purpose: Git would silently undo a local deletion or rename of a file upstream
+// modified, and an edit upstream already made would vanish before the "already applied"
+// check could see it. Those cases go through commit and rebase instead.
+func fastForwardUncommitted(cfg Config, wtPath, curHead string, session *kbSession) (string, error) {
+	fetchCtx, cancel := context.WithTimeout(context.Background(), DefaultGitTimeout)
+	err := fetchRemoteLocked(fetchCtx, cfg)
+	cancel()
+	if err != nil {
 		return curHead, err
 	}
 	targetRef := cfg.Remote + "/" + cfg.Branch
-	ahead, behind, err := aheadBehind(ctx, wtPath, "HEAD", targetRef)
-	if err != nil || ahead > 0 || behind == 0 {
-		return curHead, err
+	targetOut, stderr, err := runGit(wtPath, "rev-parse", "--verify", targetRef+"^{commit}")
+	if err != nil {
+		return curHead, fmt.Errorf("rev-parse %s: %w (%s)", targetRef, err, strings.TrimSpace(stderr))
 	}
-	if _, _, err := runGitContext(ctx, wtPath, nil, "merge", "--ff-only", "--quiet", targetRef); err != nil {
+	target := strings.TrimSpace(targetOut)
+	if target == curHead {
 		return curHead, nil
 	}
-	out, stderr, err := runGitContext(ctx, wtPath, nil, "rev-parse", "HEAD")
-	if err != nil {
-		return curHead, fmt.Errorf("read worktree HEAD after fast-forward: %w (%s)", err, strings.TrimSpace(stderr))
+	if _, _, err := runGit(wtPath, "merge-base", "--is-ancestor", curHead, target); err != nil {
+		return curHead, nil // not strictly behind
 	}
-	return strings.TrimSpace(out), nil
+	overlap, err := localEditsOverlap(wtPath, curHead, target)
+	if err != nil || overlap {
+		return curHead, err
+	}
+
+	session.FastForwardFrom = curHead
+	session.FastForwardTo = target
+	if err := writeSession(wtPath, *session); err != nil {
+		return curHead, fmt.Errorf("record fast-forward: %w", err)
+	}
+	// The result is judged by where HEAD ends up, not by the exit code: a failing
+	// post-merge hook or a timeout can report an error after HEAD has moved.
+	_, _, _ = runGit(wtPath, "merge", "--ff-only", "--quiet", target)
+	return reconcileFastForward(wtPath, session)
+}
+
+// localEditsOverlap reports whether any path with uncommitted changes in the worktree
+// (staged, unstaged or untracked) is also changed between from and to.
+func localEditsOverlap(wtPath, from, to string) (bool, error) {
+	upOut, stderr, err := runGit(wtPath, "diff", "--name-only", "-z", "--no-renames", from, to)
+	if err != nil {
+		return false, fmt.Errorf("git diff %s %s: %w (%s)", from, to, err, strings.TrimSpace(stderr))
+	}
+	upstream := map[string]bool{}
+	for _, p := range strings.Split(upOut, "\x00") {
+		if p != "" {
+			upstream[p] = true
+		}
+	}
+	stOut, stderr, err := runGit(wtPath, "status", "--porcelain=v1", "-z", "-uall", "--no-renames")
+	if err != nil {
+		return false, fmt.Errorf("git status: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	for _, rec := range strings.Split(stOut, "\x00") {
+		if len(rec) > 3 && upstream[rec[3:]] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// reconcileFastForward finishes the bookkeeping for a fast-forward recorded in the
+// session, whether it just ran or an earlier run was interrupted. It returns HEAD.
+func reconcileFastForward(wtPath string, session *kbSession) (string, error) {
+	headOut, stderr, err := runGit(wtPath, "rev-parse", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read worktree HEAD: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	head := strings.TrimSpace(headOut)
+	if session.FastForwardTo == "" {
+		return head, nil
+	}
+	switch head {
+	case session.FastForwardTo:
+		session.BaseHead = head
+	case session.FastForwardFrom:
+		// The fast-forward didn't happen; nothing moved.
+	default:
+		return head, fmt.Errorf("worktree %s is at %s, but an interrupted fast-forward from %s to %s was recorded; inspect it, or run `kb abort %s`", wtPath, shortHash(head), shortHash(session.FastForwardFrom), shortHash(session.FastForwardTo), wtPath)
+	}
+	session.FastForwardFrom, session.FastForwardTo = "", ""
+	if err := writeSession(wtPath, *session); err != nil {
+		return head, fmt.Errorf("record fast-forward result: %w", err)
+	}
+	return head, nil
 }
 
 func finishContinue(cfg Config, wtPath string, session kbSession) (FinishResult, error) {

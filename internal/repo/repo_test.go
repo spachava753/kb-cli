@@ -670,13 +670,31 @@ func TestIsNonFastForwardNarrow(t *testing.T) {
 // Agent A's commit must NOT be silently dropped as "already applied".
 func TestParallelRevertedUpstreamStillApplies(t *testing.T) {
 	cfg, _ := setupTestRepo(t)
+
+	// A longer task list lets Agent B's revert also touch another line, so tasks.md
+	// differs between Agent A's base and upstream. That keeps kb finish from
+	// fast-forwarding Agent A, and the rebase has to reapply A's patch across B's
+	// identical add-and-revert.
+	var items []string
+	for i := 1; i <= 12; i++ {
+		items = append(items, fmt.Sprintf("- [ ] Item %d", i))
+	}
+	orig := "# Tasks\n\n" + strings.Join(items, "\n") + "\n"
+	added := orig + "- [ ] Re-added task\n"
+	reverted := strings.Replace(orig, "- [ ] Item 1\n", "- [x] Item 1\n", 1)
+	seed, err := Begin(cfg, "seed-tasks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, seed, "tasks.md", orig)
+	if _, err := Finish(cfg, FinishOptions{Worktree: seed, Area: "tasks", Summary: "Seed task list", Why: "A longer list for the test.", Agent: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
 	wtA, err := Begin(cfg, "add-task-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	added := "# Tasks\n\n- [ ] Initial item\n- [ ] Re-added task\n"
-	orig := "# Tasks\n\n- [ ] Initial item\n"
 
 	// Agent B adds the same task, then reverts it in a second commit on origin/main.
 	wtB1, err := Begin(cfg, "add-task-b")
@@ -698,7 +716,7 @@ func TestParallelRevertedUpstreamStillApplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, wtB2, "tasks.md", orig)
+	writeTestFile(t, wtB2, "tasks.md", reverted)
 	if _, err := Finish(cfg, FinishOptions{
 		Worktree: wtB2,
 		Area:     "tasks",
@@ -725,7 +743,7 @@ func TestParallelRevertedUpstreamStillApplies(t *testing.T) {
 		t.Fatalf("expected commit to apply (not AlreadyApplied), got: %+v", resA)
 	}
 	data, err := os.ReadFile(filepath.Join(cfg.RepoDir, "tasks.md"))
-	if err != nil || !strings.Contains(string(data), "Re-added task") {
+	if err != nil || !strings.Contains(string(data), "Re-added task") || !strings.Contains(string(data), "- [x] Item 1\n") {
 		t.Fatalf("expected Re-added task to be present on main, got: %q (err=%v)", string(data), err)
 	}
 }
@@ -1112,5 +1130,164 @@ func TestFinishValidatesAgainstLatestUpstreamRules(t *testing.T) {
 	}
 	if n := mustGit(t, bare, "rev-list", "--count", "main"); n != "3" {
 		t.Fatalf("expected 3 commits upstream, got %s", n)
+	}
+}
+
+// A local deletion of a file upstream modified must not be undone by the fast-forward;
+// it has to surface as a conflict.
+func TestFastForwardSkipsLocalDeletionOfUpstreamChange(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wtA, err := Begin(cfg, "delete-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtB, err := Begin(cfg, "edit-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB, "finances/budget.md", "# Budget\n\nUpdated numbers.\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: wtB, Area: "finances", Summary: "Update budget", Why: "New numbers for this month.", Agent: "AgentB"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(wtA, "finances/budget.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtA, "finances/README.md", "# Finances\n")
+	var conflict *RebaseConflictError
+	_, err = Finish(cfg, FinishOptions{Worktree: wtA, Area: "finances", Summary: "Remove budget page", Why: "The budget moved to a spreadsheet.", Agent: "AgentA"})
+	if !errors.As(err, &conflict) {
+		t.Fatalf("expected a rebase conflict for delete vs modify, got %v", err)
+	}
+	if err := Abort(cfg, wtA); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When upstream already made the same deletion, kb finish reports it as already applied
+// instead of failing with "no changes to commit".
+func TestIdenticalDeletionReportsAlreadyApplied(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	var wts []string
+	for _, slug := range []string{"delete-a", "delete-b"} {
+		wt, err := Begin(cfg, slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(wt, "finances/budget.md")); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, wt, "finances/README.md", "# Finances\n")
+		wts = append(wts, wt)
+	}
+	opts := FinishOptions{Area: "finances", Summary: "Remove budget page", Why: "The budget moved to a spreadsheet.", Agent: "test"}
+	opts.Worktree = wts[0]
+	if _, err := Finish(cfg, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Worktree = wts[1]
+	res, err := Finish(cfg, opts)
+	if err != nil || !res.AlreadyApplied {
+		t.Fatalf("expected AlreadyApplied, got %+v (err=%v)", res, err)
+	}
+}
+
+// A fast-forward interrupted after Git moved HEAD (crash, timeout, or a failing
+// post-merge hook) must not look like a manual commit on the next run.
+func TestInterruptedFastForwardReconciles(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "interrupted-ff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := Begin(cfg, "upstream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, up, "travel/README.md", "# Travel\n\nUpdated.\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: up, Area: "travel", Summary: "Update travel index", Why: "Adds a line to the travel index.", Agent: "test"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A post-merge hook that kills git's parent makes the merge exit non-zero after
+	// HEAD has already moved.
+	hooks := t.TempDir()
+	writeTestFile(t, hooks, "post-merge", "#!/bin/sh\nkill -TERM $PPID\n")
+	if err := os.Chmod(filepath.Join(hooks, "post-merge"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, cfg.RepoDir, "config", "core.hooksPath", hooks)
+	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] After hook\n")
+	opts := FinishOptions{Worktree: wt, Area: "tasks", Summary: "Add task", Why: "Checks recovery from a failing post-merge hook."}
+	// The first attempt fast-forwards and then fails validation (no --agent); the
+	// retry must not mistake the fast-forwarded HEAD for a manual commit.
+	if _, err := Finish(cfg, opts); err == nil || !strings.Contains(err.Error(), "--agent") {
+		t.Fatalf("expected missing --agent failure, got %v", err)
+	}
+	opts.Agent = "test"
+	if _, err := Finish(cfg, opts); err != nil {
+		t.Fatalf("finish with failing post-merge hook: %v", err)
+	}
+	mustGit(t, cfg.RepoDir, "config", "--unset", "core.hooksPath")
+
+	// Simulate a crash after the merge but before the session was updated.
+	wt2, err := Begin(cfg, "crash-ff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up2, err := Begin(cfg, "upstream-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, up2, "travel/README.md", "# Travel\n\nUpdated again.\n")
+	if _, err := Finish(cfg, FinishOptions{Worktree: up2, Area: "travel", Summary: "Update travel index again", Why: "Another line for the travel index.", Agent: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	from := mustGit(t, wt2, "rev-parse", "HEAD")
+	to := mustGit(t, wt2, "rev-parse", "origin/main")
+	sess, err := readSession(wt2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.FastForwardFrom, sess.FastForwardTo = from, to
+	if err := writeSession(wt2, sess); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wt2, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] After hook\n- [ ] After crash\n")
+	mustGit(t, wt2, "merge", "--ff-only", "--quiet", to)
+	opts.Worktree, opts.Summary = wt2, "Add another task"
+	if _, err := Finish(cfg, opts); err != nil {
+		t.Fatalf("finish after interrupted fast-forward: %v", err)
+	}
+}
+
+// An edit staged by an earlier failed kb finish, which upstream then makes too, is
+// reported as already applied rather than silently absorbed by the fast-forward.
+func TestStagedIdenticalEditReportsAlreadyApplied(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	content := "# Tasks\n\n- [ ] Initial item\n- [ ] Same task\n"
+	wtA, err := Begin(cfg, "same-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtA, "tasks.md", content)
+	opts := FinishOptions{Worktree: wtA, Area: "tasks", Summary: "Add same task", Why: "Both agents add the same task."}
+	if _, err := Finish(cfg, opts); err == nil || !strings.Contains(err.Error(), "--agent") {
+		t.Fatalf("expected missing --agent failure, got %v", err)
+	}
+
+	wtB, err := Begin(cfg, "same-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, wtB, "tasks.md", content)
+	if _, err := Finish(cfg, FinishOptions{Worktree: wtB, Area: "tasks", Summary: "Add same task", Why: "Both agents add the same task.", Agent: "B"}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.Agent = "A"
+	res, err := Finish(cfg, opts)
+	if err != nil || !res.AlreadyApplied {
+		t.Fatalf("expected AlreadyApplied, got %+v (err=%v)", res, err)
 	}
 }
