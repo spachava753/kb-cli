@@ -205,6 +205,9 @@ func ValidateCommit(root string, cfg config.Wiki, area, summary, why string, sta
 // since the summary is the part the caller can shorten.
 func subjectLengthMessage(subject string, n int, area, summary string) string {
 	msg := fmt.Sprintf("subject %q is %d chars (max %d)", subject, n, MaxSubjectRunes)
+	if area == "" {
+		return msg + fmt.Sprintf("; the summary has %d chars and may have at most %d minus the area's length", utf8.RuneCountInString(summary), MaxSubjectRunes-2)
+	}
 	budget := MaxSubjectRunes - utf8.RuneCountInString(area+": ")
 	if budget <= 0 {
 		return msg + fmt.Sprintf("; area %q leaves no room for a summary", area)

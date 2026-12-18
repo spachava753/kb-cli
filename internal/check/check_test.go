@@ -311,6 +311,22 @@ func TestValidateCommitStrictAreasAndRenames(t *testing.T) {
 			wantErr: `is 84 chars (max 72); with area "travel/lisbon" the summary may have at most 57 chars, and it has 69`,
 		},
 		{
+			name:    "overlong summary without an area reports the general budget",
+			area:    "",
+			summary: "Add tram routes, ticket prices, and the late-night bus schedule notes too",
+			why:     "Recorded transit details for the trip.",
+			staged:  []StagedFile{{Status: "M", Path: "tasks.md"}},
+			wantErr: `the summary has 73 chars and may have at most 70 minus the area's length`,
+		},
+		{
+			name:    "area too long for any summary",
+			area:    strings.Repeat("a", 71),
+			summary: "Add notes",
+			why:     "Recorded transit details for the trip.",
+			staged:  []StagedFile{{Status: "M", Path: "tasks.md"}},
+			wantErr: "leaves no room for a summary",
+		},
+		{
 			name:    "reject missing why",
 			area:    "tasks",
 			summary: "Add new task",
@@ -337,6 +353,18 @@ func TestValidateCommitStrictAreasAndRenames(t *testing.T) {
 				t.Fatalf("expected error containing %q, got:\n%s", tc.wantErr, joined)
 			}
 		})
+	}
+}
+
+func TestValidateCommitNoSuggestionForUncasedFirstRune(t *testing.T) {
+	root := makeMiniWiki(t)
+	issues, err := ValidateCommit(root, testConfig, "tasks", "- add new task", "Need to track a new follow-up item.", []StagedFile{{Status: "M", Path: "tasks.md"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := joinIssues(issues)
+	if !strings.Contains(joined, "must start with an uppercase letter or digit") || strings.Contains(joined, "for example") {
+		t.Fatalf("expected the capital-letter issue without a suggestion, got:\n%s", joined)
 	}
 }
 
