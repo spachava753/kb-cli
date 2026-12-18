@@ -790,8 +790,9 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	if err != nil {
 		return res, err
 	}
+	retryHint := fmt.Sprintf("Nothing was committed; the worktree is still at %s. Fix the issues and run `kb finish %s --area ... --summary ... --why ... --agent ...` again.", wtPath, wtPath)
 	if len(safetyIssues) > 0 {
-		return res, &ValidationError{Issues: safetyIssues}
+		return res, &ValidationError{Issues: safetyIssues, Hint: retryHint}
 	}
 
 	// Stage all changes.
@@ -821,7 +822,7 @@ func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 
 	allIssues := append(commitIssues, repoIssues...)
 	if len(allIssues) > 0 {
-		return res, &ValidationError{Issues: allIssues}
+		return res, &ValidationError{Issues: allIssues, Hint: retryHint}
 	}
 
 	// 3. Atomically persist pending session BEFORE committing so a crash between commit and push

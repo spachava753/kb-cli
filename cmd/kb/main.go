@@ -89,11 +89,14 @@ Example:
 Bring the worktree up to the latest <remote>/<branch> when it can fast-forward,
 validate the whole wiki, create one work-log commit with trailers, rebase onto
 <remote>/<branch> and validate again, push (retrying when another push wins the race),
-remove the temporary worktree, and fast-forward the main checkout.
+remove the temporary worktree, and fast-forward the main checkout. If validation
+fails before the commit, the worktree is kept: fix the issues and run the same
+command again.
 
 Flags:
   --area <area>         Area or area/subarea prefix (see 'kb areas')
-  --summary <text>      Imperative summary without the area prefix (capitalized, no period)
+  --summary <text>      Imperative summary without the area prefix (capitalized, no period;
+                        '<area>: <summary>' must fit in 72 characters)
   --why <text>          Body explaining why the change was made
   --why-file <path|->   Read the body from a file, or '-' for stdin (not with --why)
   --agent <name>        Who made the change, for the Agent trailer (or set $KB_AGENT)

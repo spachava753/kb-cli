@@ -169,19 +169,20 @@ func ValidateCommit(root string, cfg config.Wiki, area, summary, why string, sta
 		if strings.ContainsAny(summary, "\r\n") {
 			issues = append(issues, Issue{Category: "commit", Message: "summary must be a single line"})
 		}
-		first, _ := utf8.DecodeRuneInString(summary)
+		first, size := utf8.DecodeRuneInString(summary)
 		if !unicode.IsUpper(first) && !unicode.IsDigit(first) {
-			issues = append(issues, Issue{Category: "commit", Message: fmt.Sprintf("summary %q must start with an uppercase letter or digit", summary)})
+			msg := fmt.Sprintf("summary %q must start with an uppercase letter or digit", summary)
+			if up := unicode.ToUpper(first); up != first && unicode.IsUpper(up) {
+				msg += fmt.Sprintf(" (for example %q)", string(up)+summary[size:])
+			}
+			issues = append(issues, Issue{Category: "commit", Message: msg})
 		}
 		if strings.HasSuffix(summary, ".") {
 			issues = append(issues, Issue{Category: "commit", Message: "summary must not end with a period"})
 		}
 		fullSubject := area + ": " + summary
-		if utf8.RuneCountInString(fullSubject) > MaxSubjectRunes {
-			issues = append(issues, Issue{
-				Category: "commit",
-				Message:  fmt.Sprintf("subject %q is %d chars (max %d)", fullSubject, utf8.RuneCountInString(fullSubject), MaxSubjectRunes),
-			})
+		if n := utf8.RuneCountInString(fullSubject); n > MaxSubjectRunes {
+			issues = append(issues, Issue{Category: "commit", Message: subjectLengthMessage(fullSubject, n, area, summary)})
 		}
 	}
 
@@ -198,6 +199,17 @@ func ValidateCommit(root string, cfg config.Wiki, area, summary, why string, sta
 	}
 
 	return issues, nil
+}
+
+// subjectLengthMessage explains an over-long subject in terms of the summary,
+// since the summary is the part the caller can shorten.
+func subjectLengthMessage(subject string, n int, area, summary string) string {
+	msg := fmt.Sprintf("subject %q is %d chars (max %d)", subject, n, MaxSubjectRunes)
+	budget := MaxSubjectRunes - utf8.RuneCountInString(area+": ")
+	if budget <= 0 {
+		return msg + fmt.Sprintf("; area %q leaves no room for a summary", area)
+	}
+	return msg + fmt.Sprintf("; with area %q the summary may have at most %d chars, and it has %d", area, budget, utf8.RuneCountInString(summary))
 }
 
 // touchedPathsForFile returns both destination and (for renames) source paths that must fit the commit area.

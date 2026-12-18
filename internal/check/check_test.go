@@ -295,6 +295,22 @@ func TestValidateCommitStrictAreasAndRenames(t *testing.T) {
 			wantErr: "uppercase",
 		},
 		{
+			name:    "lowercase summary gets a capitalized suggestion",
+			area:    "tasks",
+			summary: "add new task",
+			why:     "Need to track a new follow-up item.",
+			staged:  []StagedFile{{Status: "M", Path: "tasks.md"}},
+			wantErr: `must start with an uppercase letter or digit (for example "Add new task")`,
+		},
+		{
+			name:    "overlong subject reports the summary budget for the area",
+			area:    "travel/lisbon",
+			summary: "Add tram routes, ticket prices, and the late-night bus schedule notes",
+			why:     "Recorded transit details for the trip.",
+			staged:  []StagedFile{{Status: "M", Path: "travel/lisbon/README.md"}},
+			wantErr: `is 84 chars (max 72); with area "travel/lisbon" the summary may have at most 57 chars, and it has 69`,
+		},
+		{
 			name:    "reject missing why",
 			area:    "tasks",
 			summary: "Add new task",

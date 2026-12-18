@@ -36,7 +36,8 @@ Never edit %[1]s directly. One area per commit.
 1. Start a temporary detached worktree from the latest %[2]s:
      WT=$(kb begin <short-slug>)
 
-2. Edit files inside "$WT", following the wiki's AGENTS.md files.
+2. Edit files inside "$WT", following the wiki's AGENTS.md files. Use paths under
+   "$WT" (or git -C "$WT") rather than cd-ing into it: 'kb finish' removes it on success.
    Optional pre-checks:
      kb check "$WT"
      kb areas "$WT"
@@ -51,6 +52,9 @@ Never edit %[1]s directly. One area per commit.
    Use --why-file - to read a multi-line body from stdin (not together with --why).
 
 4. Recovering:
+   - Validation failure before the commit: nothing was committed and "$WT" is kept.
+     Fix the reported issues and re-run the same 'kb finish "$WT" ...'. If you lost
+     the path, 'git -C %[1]s worktree list' shows it.
    - Rebase conflict: resolve the markers in "$WT", run git -C "$WT" add <files>,
      then: kb finish --continue "$WT"
    - Validation failure after the rebase, or a failed push: fix the reported issues
@@ -79,8 +83,9 @@ Run 'kb areas' to list the valid areas.
 	p(`  - Sub-area commits may also change <area>/README.md.
   - Renames and moves must keep both the old and new path inside the area.
   - Changes across unrelated folders must be split into separate commits.
-- The subject '<area>: <Summary>' must be at most 72 characters, start with a capital
-  letter or digit, and not end with a period.
+- The subject '<area>: <Summary>' must be at most 72 characters (so the summary gets
+  70 minus the area's length), start with a capital letter or digit, and not end with
+  a period.
 - --why is required (at least 15 characters) and must add context beyond the summary.
 - --agent (or $KB_AGENT) is required and becomes the Agent trailer.
 `)

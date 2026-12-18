@@ -840,6 +840,54 @@ func TestPreflightRejectsSecretAndLargeFileBeforeStaging(t *testing.T) {
 	}
 }
 
+// A rejected first `kb finish` must keep the worktree and name it in the error,
+// so the caller can fix the issue and retry without hunting for the path.
+func TestFinishValidationFailureNamesWorktreeToRetry(t *testing.T) {
+	cfg, _ := setupTestRepo(t)
+	wt, err := Begin(cfg, "long-subject")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Abort(cfg, wt)
+	writeTestFile(t, wt, "travel/README.md", "# Travel\n\nTram notes.\n")
+
+	_, err = Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "travel",
+		Summary:  "Add tram routes, ticket prices, and the late-night bus schedule notes for the trip",
+		Why:      "Testing that an over-long subject explains the summary budget.",
+		Agent:    "TestAgent",
+	})
+	var valErr *ValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected ValidationError, got: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`with area "travel" the summary may have at most 64 chars`,
+		"the worktree is still at " + wt,
+		"`kb finish " + wt + " --area",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("expected error containing %q, got:\n%s", want, msg)
+		}
+	}
+	if _, statErr := os.Stat(wt); statErr != nil {
+		t.Fatalf("worktree should survive a validation failure: %v", statErr)
+	}
+
+	// Retrying the same worktree with a shorter summary succeeds.
+	if _, err := Finish(cfg, FinishOptions{
+		Worktree: wt,
+		Area:     "travel",
+		Summary:  "Add tram notes",
+		Why:      "Testing that an over-long subject explains the summary budget.",
+		Agent:    "TestAgent",
+	}); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+}
+
 // Regression: a --why body line starting with `Agent:` must be preserved verbatim
 // through both Finish outgoing validation and Log output.
 func TestWhyStartingWithTrailerKeyPreserved(t *testing.T) {
