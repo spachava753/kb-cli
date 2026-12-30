@@ -15,7 +15,7 @@ import (
 // and makes the first commit using the caller's Git identity. dir must not exist
 // or must be an empty folder. It returns the absolute path of the new wiki.
 func Init(dir, branch string, files []scaffold.File) (string, error) {
-	abs, err := filepath.Abs(expandHome(dir))
+	abs, err := config.AbsPath(dir)
 	if err != nil {
 		return "", err
 	}
@@ -46,7 +46,7 @@ func Init(dir, branch string, files []scaffold.File) (string, error) {
 	if _, stderr, err := runGit(abs, "add", "-A"); err != nil {
 		return "", fmt.Errorf("git add: %w (%s)", err, strings.TrimSpace(stderr))
 	}
-	msg := "wiki: Initialize wiki\n\nCreated the starter README.md, AGENTS.md and .kb.json with kb init.\n\nAgent: kb init\n"
+	msg := "wiki: Initialize wiki\n\nCreated the starter README.md, AGENTS.md, .gitattributes and .kb.json with\nkb init.\n\nAgent: kb init\n"
 	if _, stderr, err := runGit(abs, "commit", "-m", msg); err != nil {
 		return "", fmt.Errorf("git commit (files are written; set user.name and user.email, then commit them yourself): %w (%s)", err, strings.TrimSpace(stderr))
 	}

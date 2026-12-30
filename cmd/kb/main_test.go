@@ -152,7 +152,7 @@ func TestInitConfigGuideAndEndToEnd(t *testing.T) {
 	t.Setenv("GIT_COMMITTER_NAME", "Test User")
 	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.com")
 	base := t.TempDir()
-	wiki := filepath.Join(base, "notes")
+	wiki := filepath.ToSlash(filepath.Join(base, "notes")) // kb prints forward slashes on Windows too
 	bare := filepath.Join(base, "notes.git")
 
 	code, stdout, stderr := runCLI("--repo", wiki, "init")
@@ -179,6 +179,13 @@ func TestInitConfigGuideAndEndToEnd(t *testing.T) {
 	code, stdout, _ = runCLI("--repo", wiki, "guide")
 	if code != 0 || !strings.Contains(stdout, "Upstream:      origin/main") || !strings.Contains(stdout, "  - wiki: *") || strings.Contains(stdout, "Warning") {
 		t.Fatalf("guide: code=%d stdout=%q", code, stdout)
+	}
+
+	// Git for Windows defaults to autocrlf=true; the starter .gitattributes keeps a clone usable.
+	clone := filepath.Join(base, "clone")
+	gitCmd(t, base, "-c", "core.autocrlf=true", "clone", "-q", bare, clone)
+	if code, stdout, stderr := runCLI("check", clone); code != 0 {
+		t.Fatalf("check of an autocrlf clone: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 
 	code, stdout, stderr = runCLI("--repo", wiki, "begin", "first note")

@@ -1,9 +1,11 @@
 package check
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -141,6 +143,53 @@ func TestCheckMarkdownHygieneValidRegressions(t *testing.T) {
 	}
 }
 
+// A page saved with CRLF gets the line ending issue plus the same issues as its LF
+// version, and its headings, links, tables and fences are still understood.
+func TestCRLFReportsSameIssuesAsLF(t *testing.T) {
+	const links = "[anchor](#picking-dates) [other](../README.md#travel)\n\n## Picking dates\n\n"
+	for name, md := range map[string]string{
+		"valid": "# Lisbon\n\n" + links + "| A | B |\n| - | - |\n| 1 | 2 |\n\n```sh\n# code\n```\n",
+		"bad":   "# Lisbon\n\n" + links + "[gone](nope.md)\n\n#\n\n| A | B |\n| - | - |\n| 1 | 2 | 3 |\n\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n\n```go\nunclosed\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			issuesFor := func(content string) string {
+				root := makeMiniWiki(t)
+				writeFile(t, root, "travel/lisbon/README.md", content)
+				issues, err := CheckRepo(root, testConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return joinIssues(issues)
+			}
+			lf := issuesFor(md)
+			if (lf == "") != (name == "valid") {
+				t.Fatalf("unexpected issues with LF:\n%s", lf)
+			}
+			crlf := issuesFor(strings.ReplaceAll(md, "\n", "\r\n"))
+			const crlfIssue = "[markdown] travel/lisbon/README.md: contains CRLF (Windows) line endings; use LF"
+			if !strings.Contains(crlf, crlfIssue) {
+				t.Fatalf("expected CRLF issue, got:\n%s", crlf)
+			}
+			rest := strings.Trim(strings.Replace(crlf, crlfIssue, "", 1), "\n")
+			if rest = strings.ReplaceAll(rest, "\n\n", "\n"); rest != lf {
+				t.Errorf("issues differ.\nLF:\n%s\n\nCRLF:\n%s", lf, rest)
+			}
+		})
+	}
+}
+
+func TestWindowsAbsoluteLinksRejected(t *testing.T) {
+	root := makeMiniWiki(t)
+	writeFile(t, root, "computers/laptop/notes.md", "# Laptop\n\n[a](C:/Users/me/kb/x.md) [b](d:%5Cnotes%5Cx.md) [mail](mailto:me@example.com)\n")
+	issues, err := CheckRepo(root, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 2 || !strings.Contains(issues[0].Message, "absolute link") || !strings.Contains(issues[1].Message, "absolute link") {
+		t.Fatalf("expected two absolute link issues, got:\n%s", joinIssues(issues))
+	}
+}
+
 func TestCheckMarkdownHygieneShortTableDelimiterAndConflicts(t *testing.T) {
 	root := makeMiniWiki(t)
 	badMD := "#NoSpace\n\n[broken] (https://example.com)\n\n| A | B |\n| - | - |\n| 1 | 2 | 3 |\n\n<<<<<<< HEAD\nfoo\n=======\nbar\n>>>>>>> other\n\n```go\nunclosed\n"
@@ -164,23 +213,45 @@ func TestCheckMarkdownHygieneShortTableDelimiterAndConflicts(t *testing.T) {
 	}
 }
 
-func TestCheckDotfilesSecretsSymlinksNamingAndSize(t *testing.T) {
+// symlink creates a symlink, or skips the test on a Windows account that may not
+// (it needs administrator rights or developer mode).
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create symlinks: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+// A symlink must be rejected without following it.
+func TestSymlinkRejected(t *testing.T) {
+	root := makeMiniWiki(t)
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("# Secret\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, outside, filepath.Join(root, "computers/laptop/link.md"))
+	writeFile(t, root, "computers/README.md", "# Computers\n\n- [laptop](laptop/notes.md)\n- [link](laptop/link.md)\n")
+	issues, err := CheckRepo(root, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := joinIssues(issues); !strings.Contains(joined, "[file] computers/laptop/link.md: symlinks are not allowed") {
+		t.Fatalf("expected symlink issue, got:\n%s", joined)
+	}
+}
+
+func TestCheckDotfilesSecretsNamingAndSize(t *testing.T) {
 	root := makeMiniWiki(t)
 
 	// Dotfile secret inside tools/kb/.env must be caught.
 	secretVal := "TOKEN=" + "ghp_" + "1234567890abcdefghij123456\n"
 	writeFile(t, root, "tools/kb/.env", secretVal)
 
-	// Symlink must be rejected without following.
-	outside := filepath.Join(t.TempDir(), "outside.md")
-	if err := os.WriteFile(outside, []byte("# Secret\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(root, "computers/laptop/link.md")); err != nil {
-		t.Fatal(err)
-	}
 	writeFile(t, root, "computers/laptop/Bad Name.md", "# Bad\n")
-	writeFile(t, root, "computers/README.md", "# Computers\n\n- [laptop](laptop/notes.md)\n- [bad](laptop/Bad%20Name.md)\n- [link](laptop/link.md)\n")
+	writeFile(t, root, "computers/README.md", "# Computers\n\n- [laptop](laptop/notes.md)\n- [bad](laptop/Bad%20Name.md)\n")
 
 	// Oversized file > 1 MiB.
 	big := strings.Repeat("a", int(config.DefaultMaxFileBytes)+10) + "\n"
@@ -193,7 +264,6 @@ func TestCheckDotfilesSecretsSymlinksNamingAndSize(t *testing.T) {
 	joined := joinIssues(issues)
 	for _, want := range []string{
 		"[secret] tools/kb/.env:1:",
-		"[file] computers/laptop/link.md: symlinks are not allowed",
 		"[naming] computers/laptop/Bad Name.md:",
 		"[size] computers/laptop/notes.md:",
 	} {
@@ -418,9 +488,7 @@ func TestGitIndexSymlinkedAncestorRejected(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(root, "computers/laptop")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideDir, filepath.Join(root, "computers/laptop")); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, outsideDir, filepath.Join(root, "computers/laptop"))
 
 	issues, err := CheckRepo(root, testConfig)
 	if err != nil {
@@ -564,7 +632,11 @@ func TestUnreadableGitIndexFailsCheckRepo(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
-	t.Setenv("GIT_INDEX_FILE", "/dev/null")
+	badIndex := filepath.Join(t.TempDir(), "index")
+	if err := os.WriteFile(badIndex, []byte("not a Git index\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_INDEX_FILE", badIndex)
 	if _, err := CheckRepo(root, testConfig); err == nil {
 		t.Fatal("expected CheckRepo to fail when GIT_INDEX_FILE is unreadable, got nil")
 	}
@@ -751,6 +823,29 @@ func TestAreasListsConfiguredScopes(t *testing.T) {
 	for _, want := range []string{"tasks         (tasks.md)", "reading_list  (reading_list.md)", "travel/lisbon"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+}
+
+type fakeInfo struct {
+	fs.FileInfo
+	mode fs.FileMode
+}
+
+func (f fakeInfo) Mode() fs.FileMode { return f.mode }
+
+// Go reports a Windows junction as irregular but not as a folder. A OneDrive folder is
+// irregular too, but still a folder, and isn't a link.
+func TestIsLink(t *testing.T) {
+	for mode, want := range map[fs.FileMode]bool{
+		0644:                                 false,
+		fs.ModeDir | 0755:                    false,
+		fs.ModeSymlink | 0777:                true,
+		fs.ModeIrregular | 0666:              true,
+		fs.ModeDir | fs.ModeIrregular | 0777: false,
+	} {
+		if got := isLink(fakeInfo{mode: mode}); got != want {
+			t.Errorf("isLink(%v) = %v, want %v", mode, got, want)
 		}
 	}
 }

@@ -26,8 +26,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/spachava753/kb-cli/internal/proc"
 )
 
 // FileName is the name of the wiki config file at the wiki root.
@@ -227,6 +228,8 @@ func nonNil[T any](s []T) []T {
 }
 
 func decodeStrict(data []byte, v any) error {
+	// Some Windows editors and PowerShell versions save UTF-8 with a byte order mark.
+	data = bytes.TrimPrefix(data, []byte("\ufeff"))
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
@@ -384,20 +387,12 @@ func (t Trailer) Resolve(getenv func(string) string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), TrailerCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, t.Command[0], t.Command[1:]...)
-	// Run the command in its own process group and kill the whole group on timeout,
-	// and stop waiting for output shortly after, so a child that keeps stdout open
-	// can't hang kb finish.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// proc.Run kills the command and its children on timeout. Also stop waiting for
+	// output shortly after, so a child that keeps stdout open can't hang kb finish.
 	cmd.WaitDelay = time.Second
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	if err := proc.Run(cmd); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("run %s: timed out after %s", t.Command[0], TrailerCommandTimeout)
 		}
@@ -476,12 +471,23 @@ func LoadUser(p string) (User, error) {
 	return u, nil
 }
 
-// ExpandHome replaces a leading "~/" with the user's home directory.
+// ExpandHome replaces a leading "~/" (or "~\" on Windows) with the user's home directory.
 func ExpandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || (len(p) > 1 && p[0] == '~' && os.IsPathSeparator(p[1])) {
 		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, strings.TrimPrefix(p[1:], "/"))
+			return filepath.Join(home, p[1:])
 		}
 	}
 	return p
+}
+
+// AbsPath expands a leading "~/" and returns p as a clean absolute path. On Windows it
+// uses forward slashes, as Git does: kb prints these paths for people and agents to paste
+// into commands, and an unquoted backslash is an escape character in Git Bash.
+func AbsPath(p string) (string, error) {
+	abs, err := filepath.Abs(ExpandHome(p))
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(abs), nil
 }

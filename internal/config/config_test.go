@@ -112,14 +112,53 @@ func TestLoadUserRejectsBadTrailers(t *testing.T) {
 	}
 }
 
+// Windows PowerShell and some editors write UTF-8 with a byte order mark and CRLF.
+func TestConfigFilesMayHaveBOMAndCRLF(t *testing.T) {
+	const prefix = "\ufeff{\r\n  "
+	w, err := ParseWiki([]byte(prefix+"\"max_file_bytes\": 42\r\n}\r\n"), "test")
+	if err != nil || w.MaxFileBytes != 42 {
+		t.Errorf("ParseWiki: max=%d err=%v", w.MaxFileBytes, err)
+	}
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(prefix+"\"repo\": \"~/notes\"\r\n}\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := LoadUser(p); err != nil || u.Repo != "~/notes" {
+		t.Errorf("LoadUser: %+v err=%v", u, err)
+	}
+}
+
+func TestExpandHomeAndAbsPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows
+	for in, want := range map[string]string{
+		"~":           home,
+		"~/a/b":       filepath.Join(home, "a", "b"),
+		"~user/notes": "~user/notes",
+		"notes":       "notes",
+		"":            "",
+	} {
+		if got := ExpandHome(in); got != want {
+			t.Errorf("ExpandHome(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// The platform's own separator works too: "~\\notes" on Windows.
+	want := filepath.ToSlash(filepath.Join(home, "notes"))
+	if got, err := AbsPath("~" + string(filepath.Separator) + "notes"); err != nil || got != want {
+		t.Errorf("AbsPath = %q (err=%v), want %q", got, err, want)
+	}
+}
+
 func TestTrailerCommandTimeoutKillsChildren(t *testing.T) {
 	old := TrailerCommandTimeout
 	TrailerCommandTimeout = 300 * time.Millisecond
 	defer func() { TrailerCommandTimeout = old }()
 
 	start := time.Now()
-	// The background sleep keeps stdout open after the shell is killed.
-	_, err := Trailer{Key: "X", Command: []string{"sh", "-c", "sleep 30 & wait"}}.Resolve(func(string) string { return "" })
+	// The background sleep keeps stdout open after the shell is killed. Going through a
+	// Git alias finds a POSIX shell on every platform.
+	_, err := Trailer{Key: "X", Command: []string{"git", "-c", "alias.hang=!sleep 30 & wait", "hang"}}.Resolve(func(string) string { return "" })
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got %v", err)
 	}

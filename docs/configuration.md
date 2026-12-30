@@ -29,11 +29,12 @@ Other environment variables:
 
 - `KB_AGENT`: default for `kb finish --agent`.
 - `KB_CONFIG`: path of the user config file, instead of the default location.
-- `GIT_SSH_COMMAND`: passed through to Git. When it is unset, `kb` runs SSH with `BatchMode=yes` and a 10 second connect timeout so a remote that wants a password fails instead of hanging.
+- `GIT_SSH_COMMAND`: passed through to Git. When it is unset, `kb` runs SSH with `BatchMode=yes` and a 10 second connect timeout so a remote that wants a password fails instead of hanging. (If `GIT_SSH` is set, `kb` leaves SSH alone.)
+- `GCM_INTERACTIVE`: passed through to Git. When it is unset, `kb` sets it to `never`, so [Git Credential Manager](https://github.com/git-ecosystem/git-credential-manager) uses saved credentials but never opens a sign-in window. Sign in once with plain `git fetch` or `git push`.
 
 ### User config
 
-The user config file is `$XDG_CONFIG_HOME/kb/config.json`, which is usually `~/.config/kb/config.json`. It is optional.
+The user config file is `$XDG_CONFIG_HOME/kb/config.json`, which is usually `~/.config/kb/config.json` (`%USERPROFILE%\.config\kb\config.json` on Windows). It is optional.
 
 ```json
 {
@@ -171,7 +172,7 @@ Some agent hosts export the current session in environment variables. This user 
 }
 ```
 
-Replace `HOST_*` and `host-cli` with what your agent host provides.
+Replace `HOST_*` and `host-cli` with what your agent host provides. The command runs directly, not through a shell. On Windows `sh` is usually not on `PATH`; use `["powershell", "-NoProfile", "-Command", "..."]` or the full path of Git's `sh.exe`.
 
 ## Keeping the checkout fresh
 
@@ -231,6 +232,21 @@ If the wiki isn't at `~/kb`, add `Environment=KB_REPO=%h/path/to/wiki` under `[S
 launchctl load ~/Library/LaunchAgents/com.example.kb-watch.plist
 ```
 
+### Task Scheduler (Windows)
+
+In PowerShell:
+
+```powershell
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute "$env:USERPROFILE\go\bin\kb.exe" -Argument "watch --interval 30s"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "kb watch" -Action $action -Trigger $trigger -Settings $settings
+Start-ScheduledTask -TaskName "kb watch"
+```
+
+The task runs in a console window, which you can minimize. Closing the window stops it until you next log on.
+
 The service needs Git and SSH credentials that work without a prompt, such as an SSH key in the agent or a credential helper.
 
 ## Guarding the main checkout
@@ -248,3 +264,25 @@ fi
 EOF
 chmod +x ~/kb/.git/hooks/pre-commit
 ```
+
+## Windows
+
+`kb` needs [Git for Windows](https://gitforwindows.org). It works from Git Bash, PowerShell and `cmd`. The examples in these docs and in `kb guide` use POSIX shell syntax; in PowerShell, start an edit with:
+
+```powershell
+$WT = kb begin first-note
+```
+
+Put each command on one line there, instead of ending lines with `\`.
+
+**Line endings.** Pages must use LF, so set your editor to save with LF. Git for Windows converts files to CRLF on checkout by default. Edit worktrees from `kb begin` aren't affected, but `kb check` on the main checkout then reports every page. Wikis made with `kb init` have a `.gitattributes` that prevents this. For an older wiki, add this line to a `.gitattributes` file at the wiki root:
+
+```text
+* text=auto eol=lf
+```
+
+or clone it with `git clone -c core.autocrlf=false <url>`. A checkout that already has CRLF files needs to be cloned again.
+
+**Files in use.** Windows can't delete a folder that a program has open. If a shell or editor is still in the worktree when `kb finish` ends, the commit is pushed but `kb finish` reports that it couldn't remove the worktree; close the program and delete the folder.
+
+**Long paths.** If Git reports `Filename too long`, run `git config --global core.longpaths true`, or set `worktrees_dir` to a shorter path.

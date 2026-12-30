@@ -62,6 +62,7 @@ var (
 		".gitattributes": true,
 		config.FileName:  true,
 	}
+	driveLinkRE    = regexp.MustCompile(`^[a-zA-Z]:[/\\]`)
 	schemeRE       = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
 	dirSegRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	fileNameRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
@@ -381,8 +382,14 @@ func listRepoFiles(root string) ([]string, error) {
 	return files, err
 }
 
+// isLink reports whether an Lstat result is a symlink or, on Windows, a junction or other
+// link-like reparse point, which Go reports as an irregular file that isn't a directory.
+func isLink(info fs.FileInfo) bool {
+	return info.Mode()&fs.ModeSymlink != 0 || info.Mode()&(fs.ModeIrregular|fs.ModeDir) == fs.ModeIrregular
+}
+
 // findSymlinkAncestor checks every directory prefix of rel under root using Lstat.
-// Returns the first ancestor path (slash-separated) that is a symlink, if any.
+// Returns the first ancestor path (slash-separated) that is a symlink or junction, if any.
 func findSymlinkAncestor(root, rel string) (string, error) {
 	parts := strings.Split(path.Clean(filepath.ToSlash(rel)), "/")
 	cur := root
@@ -398,7 +405,7 @@ func findSymlinkAncestor(root, rel string) (string, error) {
 			}
 			return "", err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if isLink(info) {
 			return strings.Join(parts[:i+1], "/"), nil
 		}
 	}
@@ -425,7 +432,7 @@ func readBoundedRegularFile(root, rel string, maxBytes int64, largeFileHint stri
 	if err != nil {
 		return nil, nil, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if isLink(info) {
 		return nil, &Issue{
 			Category: "file",
 			Path:     rel,
@@ -575,6 +582,10 @@ func CheckRepo(root string, cfg config.Wiki) ([]Issue, error) {
 				})
 				continue
 			}
+			if driveLinkRE.MatchString(unescapeQuiet(target)) {
+				issues = append(issues, absoluteLinkIssue(src, lnk.line, target))
+				continue
+			}
 			if schemeRE.MatchString(target) {
 				continue
 			}
@@ -603,12 +614,7 @@ func CheckRepo(root string, cfg config.Wiki) ([]Issue, error) {
 
 			decoded := unescapeQuiet(filePart)
 			if strings.HasPrefix(decoded, "/") {
-				issues = append(issues, Issue{
-					Category: "link",
-					Path:     src,
-					Line:     lnk.line,
-					Message:  fmt.Sprintf("absolute link %q (use a relative path)", target),
-				})
+				issues = append(issues, absoluteLinkIssue(src, lnk.line, target))
 				continue
 			}
 
@@ -720,6 +726,15 @@ func CheckRepo(root string, cfg config.Wiki) ([]Issue, error) {
 	return issues, nil
 }
 
+func absoluteLinkIssue(src string, line int, target string) Issue {
+	return Issue{
+		Category: "link",
+		Path:     src,
+		Line:     line,
+		Message:  fmt.Sprintf("absolute link %q (use a relative path)", target),
+	}
+}
+
 func checkSecrets(rel string, data []byte, hint string) []Issue {
 	if !utf8.Valid(data) {
 		return nil
@@ -813,7 +828,9 @@ func checkMarkdownHygiene(rel string, data []byte, doc parsedDoc) []Issue {
 		})
 	}
 
-	rawLines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	// CRLF is reported above; drop the \r so the line checks below still work.
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	rawLines := strings.Split(strings.TrimSuffix(normalized, "\n"), "\n")
 	inFence := false
 	fenceChar := byte(0)
 	fenceLen := 0
@@ -1027,11 +1044,9 @@ func Backlinks(root, targetPath string, cfg config.Wiki) ([]string, error) {
 		return nil, err
 	}
 	relTarget, err := filepath.Rel(absRoot, absTarget)
-	if err != nil {
-		return nil, err
-	}
 	relTarget = path.Clean(filepath.ToSlash(relTarget))
-	if relTarget == ".." || strings.HasPrefix(relTarget, "../") {
+	// Rel fails when the paths are on different Windows drives.
+	if err != nil || relTarget == ".." || strings.HasPrefix(relTarget, "../") {
 		return nil, fmt.Errorf("path %q is outside wiki root %s", targetPath, absRoot)
 	}
 
@@ -1045,7 +1060,7 @@ func Backlinks(root, targetPath string, cfg config.Wiki) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("target path %q does not exist: %w", targetPath, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if isLink(info) {
 		return nil, fmt.Errorf("target path %q is a symlink (not allowed in the wiki)", targetPath)
 	}
 

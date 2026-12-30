@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -36,7 +37,7 @@ Environment variables:
   KB_REPO, KB_WORKTREES_DIR, KB_REMOTE, KB_BRANCH, KB_AGENT, KB_CONFIG
 
 Commands:
-  init [path]             Create a new wiki with starter README.md, AGENTS.md and .kb.json
+  init [path]             Create a new wiki with starter files and rules
   config                  Show resolved settings and the wiki's effective rules
   guide                   Print the agent workflow, commit rules and guardrails
   begin <slug>            Create a temporary worktree at the latest <remote>/<branch>
@@ -56,8 +57,8 @@ var cmdHelpText = map[string]string{
 
 Create a new wiki at path (default: the configured repo, ~/kb unless set). The
 folder must not exist or must be empty. kb init runs git init on the configured
-branch, writes a starter README.md, AGENTS.md and .kb.json, and makes the first
-commit with your Git identity. It does not add a remote; do that next:
+branch, writes a starter README.md, AGENTS.md, .gitattributes (LF line endings on
+every platform) and .kb.json, and makes the first commit with your Git identity. It does not add a remote; do that next:
 
   git -C <path> remote add origin <url>
   git -C <path> push -u origin main
@@ -79,7 +80,8 @@ Fetch <remote>/<branch> (serialized with a lock) and create a detached worktree 
 <worktrees>/edit-<slug>-<random>. Prints the absolute worktree path.
 
 Example:
-  WT=$(kb begin add-flight-notes)
+  WT=$(kb begin add-flight-notes)      # sh, bash, zsh, Git Bash
+  $WT = kb begin add-flight-notes      # PowerShell
 `,
 	"finish": `Usage:
   kb finish <worktree> --area <area> --summary <summary> --why <why> [--agent <agent>]
@@ -130,7 +132,8 @@ checkout is ahead, has diverged, is on another branch, or has conflicting local 
 
 Run 'kb sync' now and then on every interval (minimum 5s) until interrupted. Each
 run has a timeout so a stalled connection is cancelled and retried on the next tick.
-Run it under a service manager (systemd, launchd) to keep a checkout fresh.
+Run it under a service manager (systemd, launchd, Windows Task Scheduler) to keep a
+checkout fresh.
 `,
 	"log": `Usage: kb log [--since <spec>] [--area <area>] [--trailer <key=value>]... [-n <count>]
 
@@ -311,7 +314,12 @@ func cmdInit(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  git -C %s remote add %s <url-of-an-empty-repo>\n", shellQuote(dir), cfg.Remote)
 	fmt.Fprintf(stdout, "  git -C %s push -u %s %s\n", shellQuote(dir), cfg.Remote, cfg.Branch)
 	if dir != cfg.RepoDir {
-		fmt.Fprintf(stdout, "  export KB_REPO=%s   # or set \"repo\" in %s\n", shellQuote(dir), cfg.UserConfigPath)
+		if runtime.GOOS == "windows" {
+			// Every Windows shell sets environment variables differently.
+			fmt.Fprintf(stdout, "  set \"repo\": \"%s\" in %s (or the KB_REPO environment variable)\n", dir, cfg.UserConfigPath)
+		} else {
+			fmt.Fprintf(stdout, "  export KB_REPO=%s   # or set \"repo\" in %s\n", shellQuote(dir), cfg.UserConfigPath)
+		}
 	}
 	fmt.Fprintln(stdout, "  kb guide")
 	return 0
@@ -319,7 +327,7 @@ func cmdInit(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 
 func shellQuote(s string) string {
 	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '_' || r == '-' || r == '~' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+		return !(r == '/' || r == '.' || r == '_' || r == '-' || r == '~' || r == ':' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
 	}) < 0 {
 		return s
 	}
@@ -349,7 +357,7 @@ func cmdConfig(cfg repo.Config, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "remote:        %s\n", cfg.Remote)
 	fmt.Fprintf(stdout, "branch:        %s\n", cfg.Branch)
 	fmt.Fprintf(stdout, "user config:   %s\n", exists(cfg.UserConfigPath))
-	wikiPath := filepath.Join(cfg.RepoDir, config.FileName)
+	wikiPath := filepath.ToSlash(filepath.Join(cfg.RepoDir, config.FileName))
 	fmt.Fprintf(stdout, "wiki config:   %s\n", exists(wikiPath))
 	w, err := cfg.WikiConfig(cfg.RepoDir)
 	if err != nil {
@@ -446,7 +454,7 @@ func cmdFinish(cfg repo.Config, args []string, stdin io.Reader, stdout, stderr i
 			fmt.Fprintf(stderr, "error reading --why-file: %v\n", err)
 			return 1
 		}
-		whyText = string(data)
+		whyText = strings.TrimPrefix(string(data), "\ufeff") // a byte order mark from a Windows editor
 	}
 
 	res, err := repo.Finish(cfg, repo.FinishOptions{

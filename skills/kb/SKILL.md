@@ -23,7 +23,7 @@ kb help <command>     # flags and examples for any command
 
 - **Reading:** Read files directly from the main checkout shown by `kb guide`. You don't need `kb sync` before routine reads unless the user says the checkout isn't kept fresh.
 - **Wiki instructions:** Before reading or writing in a folder, read the root `AGENTS.md` and every nested `AGENTS.md` down to that folder. When reading across an area, check its subfolders for `AGENTS.md` files too.
-- **Editing:** Never edit the main checkout directly or leave wiki edits uncommitted. Make each change in a temporary worktree, one area per commit: `WT=$(kb begin <slug>)`, edit in `"$WT"`, then `kb finish "$WT" --area <area> --summary "..." --why "..." --agent "<your name>"`, or `kb abort "$WT"` to drop it.
+- **Editing:** Never edit the main checkout directly or leave wiki edits uncommitted. Make each change in a temporary worktree, one area per commit: `WT=$(kb begin <slug>)` (in PowerShell, `$WT = kb begin <slug>`), edit in `"$WT"`, then `kb finish "$WT" --area <area> --summary "..." --why "..." --agent "<your name>"`, or `kb abort "$WT"` to drop it.
 - **Work log:** `--summary` says what changed and `--why` says why, plus any follow-ups. Use `kb log` to see what was done recently before starting related work.
 - **Commit subject:** `<area>: <summary>` must be 72 characters or fewer, so the summary gets 70 minus the area's length, and the summary must start with a capital letter or digit.
 - **Worktree path:** Don't `cd` into `"$WT"`; use paths under it. `kb finish` deletes it on success, which would leave your shell in a missing directory.

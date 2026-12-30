@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/spachava753/kb-cli/internal/config"
@@ -23,6 +24,13 @@ func renderGuide(cfg repo.Config, w config.Wiki, wikiErr error) string {
 		p("\nWarning: could not load %s (%v); showing default rules.\n", config.FileName, wikiErr)
 	}
 
+	if runtime.GOOS == "windows" {
+		p(`
+Commands below are written for a POSIX shell such as Git Bash. In PowerShell, start an
+edit with $WT = kb begin <short-slug>, and put each command on one line.
+`)
+	}
+
 	p(`
 ## Reading
 - Read files directly from %[1]s. Keep it fresh with 'kb watch' running in the
@@ -38,6 +46,7 @@ Never edit %[1]s directly. One area per commit.
 
 2. Edit files inside "$WT", following the wiki's AGENTS.md files. Use paths under
    "$WT" (or git -C "$WT") rather than cd-ing into it: 'kb finish' removes it on success.
+   (Windows can't remove a folder that a shell or program is still using.)
    Optional pre-checks:
      kb check "$WT"
      kb areas "$WT"

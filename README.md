@@ -25,7 +25,7 @@ Notes stay plain Markdown with relative links, so they also read well on GitHub,
 
 ## Install
 
-You need Git and Go 1.24 or newer. `kb` runs on Linux and macOS.
+You need Git and Go 1.24 or newer. `kb` runs on Linux, macOS and Windows (with [Git for Windows](https://gitforwindows.org)).
 
 ```sh
 go install github.com/spachava753/kb-cli/cmd/kb@latest
@@ -33,12 +33,14 @@ go install github.com/spachava753/kb-cli/cmd/kb@latest
 
 This puts a `kb` binary in `$(go env GOPATH)/bin` (usually `~/go/bin`), which should be on your `PATH`.
 
+The commands on this page are written for a POSIX shell. On Windows, run them in Git Bash, or see [Windows](docs/configuration.md#windows) for PowerShell and line endings.
+
 ## Quick start
 
 Create a wiki and give it an upstream. `kb` syncs through a Git remote, so use any empty repository you can push to: a private GitHub repository, or a bare repository on your own machine.
 
 ```sh
-kb init ~/kb                                   # README.md, AGENTS.md, .kb.json, first commit
+kb init ~/kb                                   # starter files, .kb.json, first commit
 git init --bare ~/kb.git                       # or create an empty private repo on a Git host
 git -C ~/kb remote add origin ~/kb.git
 git -C ~/kb push -u origin main
@@ -81,7 +83,7 @@ If `kb finish` finds problems, it lists them and leaves the worktree in place. F
 
 Agents learn the full workflow from `kb guide`, which prints it with your paths and your wiki's rules filled in.
 
-To keep the main checkout current while agents push from other worktrees or machines, run `kb watch` in the background. [docs/configuration.md](docs/configuration.md#keeping-the-checkout-fresh) has systemd and launchd examples.
+To keep the main checkout current while agents push from other worktrees or machines, run `kb watch` in the background. [docs/configuration.md](docs/configuration.md#keeping-the-checkout-fresh) has systemd, launchd and Windows Task Scheduler examples.
 
 ## Configuration
 

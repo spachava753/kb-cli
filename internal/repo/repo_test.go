@@ -8,9 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -92,6 +92,8 @@ func setupTestRepo(t *testing.T) (Config, string) {
 	mustGit(t, repoDir, "init", "-b", "main")
 	mustGit(t, repoDir, "config", "user.name", "Test User")
 	mustGit(t, repoDir, "config", "user.email", "test@example.com")
+	// Tests compare file contents; don't depend on the Git for Windows default.
+	mustGit(t, repoDir, "config", "core.autocrlf", "false")
 	mustGit(t, repoDir, "remote", "add", "origin", bareDir)
 
 	writeTestFile(t, repoDir, "README.md", "# Wiki\n\n- [Travel](travel/README.md)\n- [Finances](finances/README.md)\n- [Tasks](tasks.md)\n")
@@ -506,7 +508,7 @@ func TestRequiredAttributionTrailers(t *testing.T) {
 	}
 
 	// A working command supplies the value.
-	cfg.UserTrailers[2].Command = []string{"sh", "-c", "printf '\\n  Title from command  \\nsecond line\\n'"}
+	cfg.UserTrailers[2].Command = []string{"git", "-c", "alias.title=!echo; echo '  Title from command  '; echo second line", "title"}
 	if _, err := Finish(cfg, FinishOptions{
 		Worktree: wt,
 		Area:     "tasks",
@@ -932,13 +934,10 @@ func TestLockAndSubprocessRespectContextCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		t.Fatal(err)
+	defer lockFile.Close()
+	if locked, err := tryLockFile(lockFile); err != nil || !locked {
+		t.Fatalf("lock: %v %v", locked, err)
 	}
-	defer func() {
-		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-		_ = lockFile.Close()
-	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
@@ -949,6 +948,13 @@ func TestLockAndSubprocessRespectContextCancel(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("lock cancellation took too long: %v", time.Since(start))
+	}
+
+	if err := unlockFile(lockFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := withSyncLockContext(context.Background(), cfg.RepoDir, func() error { return nil }); err != nil {
+		t.Fatalf("lock should be free again: %v", err)
 	}
 
 	// 2. Spawn a git alias that forks a background sleep retaining stdout and confirm runGitContext terminates promptly.
@@ -964,6 +970,26 @@ func TestLockAndSubprocessRespectContextCancel(t *testing.T) {
 	}
 }
 
+// installKillingHook installs a hook during which the Git command that runs it dies, as
+// from a crash or timeout.
+func installKillingHook(t *testing.T, repoDir, name string) {
+	t.Helper()
+	hooks := t.TempDir()
+	script := "kill -TERM $PPID\n"
+	if runtime.GOOS == "windows" {
+		// Git isn't an MSYS process there, so the hook's shell can't signal it. Hang once
+		// and let kb's own timeout kill it.
+		script = "[ -e \"$0.ran\" ] && exit 0\n: > \"$0.ran\"\nsleep 60\n"
+		old := DefaultGitTimeout
+		DefaultGitTimeout = 10 * time.Second
+		t.Cleanup(func() { DefaultGitTimeout = old })
+	}
+	if err := os.WriteFile(filepath.Join(hooks, name), []byte("#!/bin/sh\n"+script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repoDir, "config", "core.hooksPath", filepath.ToSlash(hooks))
+}
+
 // Regression (post-commit hook failure): if `git commit` creates the commit and then
 // exits non-zero (e.g. failing post-commit hook or timeout), session.PendingCommit stays true
 // so `kb finish --continue` reconciles and pushes cleanly.
@@ -975,17 +1001,8 @@ func TestPostCommitHookErrorRecoversViaContinue(t *testing.T) {
 	}
 	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] Hook test item\n")
 
-	// Install a post-commit hook that terminates its parent `git commit` process AFTER Git has
-	// already written the commit (simulating a post-commit timeout/signal kill).
-	hooksDir := filepath.Join(t.TempDir(), "hooks")
-	if err := os.MkdirAll(hooksDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	hookPath := filepath.Join(hooksDir, "post-commit")
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\nkill -TERM $PPID\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	mustGit(t, cfg.RepoDir, "config", "core.hooksPath", hooksDir)
+	// Stop `git commit` in its post-commit hook, AFTER Git has already written the commit.
+	installKillingHook(t, cfg.RepoDir, "post-commit")
 
 	_, err = Finish(cfg, FinishOptions{
 		Worktree: wt,
@@ -1032,17 +1049,18 @@ func TestSyncSkipsIfBranchSwitchesDuringFetch(t *testing.T) {
 	// Configure a custom upload-pack wrapper that counts invocations:
 	// - Invocation #1 is `git ls-remote` (do NOT switch yet).
 	// - Invocation #2 is `git fetch` (switch cfg.RepoDir to `feature` during fetch).
-	wrapperDir := t.TempDir()
-	countFile := filepath.Join(wrapperDir, "count")
-	switchedFile := filepath.Join(wrapperDir, "switched")
-	wrapper := filepath.Join(wrapperDir, "upload-pack-switch.sh")
+	// Git runs it through a shell, where a backslash would be an escape character.
+	wrapperDir := filepath.ToSlash(t.TempDir())
+	countFile := wrapperDir + "/count"
+	switchedFile := wrapperDir + "/switched"
+	wrapper := wrapperDir + "/upload-pack-switch.sh"
 	script := "#!/bin/sh\n" +
 		"n=0\n" +
 		"if [ -f " + countFile + " ]; then n=$(cat " + countFile + "); fi\n" +
 		"n=$((n + 1))\n" +
 		"echo \"$n\" > " + countFile + "\n" +
 		"if [ \"$n\" -eq 2 ]; then\n" +
-		"  git -C " + cfg.RepoDir + " checkout -q -b feature\n" +
+		"  git -C " + filepath.ToSlash(cfg.RepoDir) + " checkout -q -b feature\n" +
 		"  echo yes > " + switchedFile + "\n" +
 		"fi\n" +
 		"exec git-upload-pack \"$@\"\n"
@@ -1257,14 +1275,9 @@ func TestInterruptedFastForwardReconciles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A post-merge hook that kills git's parent makes the merge exit non-zero after
-	// HEAD has already moved.
-	hooks := t.TempDir()
-	writeTestFile(t, hooks, "post-merge", "#!/bin/sh\nkill -TERM $PPID\n")
-	if err := os.Chmod(filepath.Join(hooks, "post-merge"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	mustGit(t, cfg.RepoDir, "config", "core.hooksPath", hooks)
+	// A post-merge hook that stops the merge makes it exit non-zero after HEAD has
+	// already moved.
+	installKillingHook(t, cfg.RepoDir, "post-merge")
 	writeTestFile(t, wt, "tasks.md", "# Tasks\n\n- [ ] Initial item\n- [ ] After hook\n")
 	opts := FinishOptions{Worktree: wt, Area: "tasks", Summary: "Add task", Why: "Checks recovery from a failing post-merge hook."}
 	// The first attempt fast-forwards and then fails validation (no --agent); the
@@ -1337,5 +1350,68 @@ func TestStagedIdenticalEditReportsAlreadyApplied(t *testing.T) {
 	res, err := Finish(cfg, opts)
 	if err != nil || !res.AlreadyApplied {
 		t.Fatalf("expected AlreadyApplied, got %+v (err=%v)", res, err)
+	}
+}
+
+// Git for Windows defaults to core.autocrlf=true. Edit worktrees must still be checked out
+// with the committed LF endings, or every page would fail the line ending check, and the
+// main checkout must keep following the user's setting so that it can still be synced.
+func TestAutoCRLFCheckout(t *testing.T) {
+	cfg, bare := setupTestRepo(t)
+	main := filepath.Join(t.TempDir(), "crlf-main")
+	mustGit(t, bare, "clone", "-q", "-c", "core.autocrlf=true", "-c", "user.name=Test User", "-c", "user.email=test@example.com", bare, main)
+	cfg.RepoDir = main
+	read := func(dir, rel string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if got := read(main, "tasks.md"); !strings.Contains(got, "\r\n") {
+		t.Fatalf("expected the test's main checkout to use CRLF, got %q", got)
+	}
+
+	wt, err := Begin(cfg, "crlf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(wt, "tasks.md"); strings.Contains(got, "\r") {
+		t.Fatalf("worktree was checked out with CRLF: %q", got)
+	}
+	const content = "# Tasks\n\n- [ ] Initial item\n- [ ] New item\n"
+	opts := FinishOptions{Worktree: wt, Area: "tasks", Summary: "Add new item", Why: "Checks line endings with autocrlf on.", Agent: "test"}
+	writeTestFile(t, wt, "tasks.md", strings.ReplaceAll(content, "\n", "\r\n"))
+	if _, err := Finish(cfg, opts); err == nil || !strings.Contains(err.Error(), "tasks.md: contains CRLF") {
+		t.Fatalf("expected a CRLF issue for the edited page only, got %v", err)
+	} else if strings.Contains(err.Error(), "README.md") {
+		t.Fatalf("untouched pages should pass, got %v", err)
+	}
+	writeTestFile(t, wt, "tasks.md", content)
+	res, err := Finish(cfg, opts)
+	if err != nil || res.SyncErr != nil || !res.SyncResult.Synced {
+		t.Fatalf("finish: %+v err=%v", res, err)
+	}
+	if got := mustGit(t, bare, "show", "main:tasks.md"); got != strings.TrimSpace(content) {
+		t.Fatalf("committed content is %q", got)
+	}
+	if got := read(main, "tasks.md"); got != strings.ReplaceAll(content, "\n", "\r\n") {
+		t.Fatalf("main checkout has %q", got)
+	}
+	if st := mustGit(t, main, "status", "--porcelain"); st != "" {
+		t.Fatalf("main checkout is dirty:\n%s", st)
+	}
+}
+
+func TestReplaceFileOverwrites(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, dir, "old", "old")
+	writeTestFile(t, dir, "new", "new")
+	if err := replaceFile(filepath.Join(dir, "new"), filepath.Join(dir, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "old")); err != nil || string(data) != "new" {
+		t.Fatalf("got %q, %v", data, err)
 	}
 }

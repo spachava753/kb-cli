@@ -14,16 +14,18 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spachava753/kb-cli/internal/check"
 	"github.com/spachava753/kb-cli/internal/config"
+	"github.com/spachava753/kb-cli/internal/proc"
 )
+
+// DefaultGitTimeout bounds each Git command. It is a variable so tests can shorten it.
+var DefaultGitTimeout = 60 * time.Second
 
 const (
 	MaxPushRetries     = 5
-	DefaultGitTimeout  = 60 * time.Second
 	DefaultSyncTimeout = 25 * time.Second
 	sessionFileName    = "kb-session.json"
 )
@@ -80,8 +82,7 @@ func resolveConfig(flags Flags, user config.User, userPath string, getenv func(s
 	if repoDir == "" {
 		repoDir = "~/kb"
 	}
-	repoDir = filepath.Clean(config.ExpandHome(repoDir))
-	if abs, err := filepath.Abs(repoDir); err == nil {
+	if abs, err := config.AbsPath(repoDir); err == nil {
 		repoDir = abs
 	}
 
@@ -89,8 +90,7 @@ func resolveConfig(flags Flags, user config.User, userPath string, getenv func(s
 	if wtDir == "" {
 		wtDir = DefaultWorktreesDir(repoDir)
 	}
-	wtDir = filepath.Clean(config.ExpandHome(wtDir))
-	if abs, err := filepath.Abs(wtDir); err == nil {
+	if abs, err := config.AbsPath(wtDir); err == nil {
 		wtDir = abs
 	}
 
@@ -100,7 +100,7 @@ func resolveConfig(flags Flags, user config.User, userPath string, getenv func(s
 		Remote:         pick(flags.Remote, getenv("KB_REMOTE"), user.Remote, DefaultRemote),
 		Branch:         pick(flags.Branch, getenv("KB_BRANCH"), user.Branch, DefaultBranch),
 		UserTrailers:   user.Trailers,
-		UserConfigPath: userPath,
+		UserConfigPath: filepath.ToSlash(userPath),
 	}
 }
 
@@ -122,12 +122,16 @@ func (c Config) WikiConfig(root string) (config.Wiki, error) {
 	return config.LoadWiki(root)
 }
 
-func expandHome(p string) string { return config.ExpandHome(p) }
-
 func nonInteractiveGitEnv(extraEnv []string) []string {
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	if os.Getenv("GIT_SSH_COMMAND") == "" {
+	// GIT_SSH_COMMAND overrides GIT_SSH, which Git for Windows sets when it is installed
+	// to use PuTTY's plink.
+	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
 		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10")
+	}
+	// Git Credential Manager, the default on Windows, otherwise opens a sign-in window.
+	if os.Getenv("GCM_INTERACTIVE") == "" {
+		env = append(env, "GCM_INTERACTIVE=never")
 	}
 	return append(env, extraEnv...)
 }
@@ -135,31 +139,28 @@ func nonInteractiveGitEnv(extraEnv []string) []string {
 func runGitContext(ctx context.Context, dir string, extraEnv []string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = nonInteractiveGitEnv(extraEnv)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := proc.Run(cmd)
 	return stdout.String(), stderr.String(), err
 }
 
+// runGit runs a Git command with the default timeout, keeping line endings exactly as
+// committed. Git for Windows sets core.autocrlf=true by default, which would check out edit
+// worktrees with CRLF (so every page fails the line ending check) and commit something
+// other than the bytes that were checked. The fast-forward of the main checkout goes through
+// runGitContext instead and follows the user's own setting, because Git would see files it
+// checked out with CRLF as modified under a different one.
 func runGit(dir string, args ...string) (string, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultGitTimeout)
-	defer cancel()
-	return runGitContext(ctx, dir, nil, args...)
+	return runGitEnv(dir, nil, args...)
 }
 
 func runGitEnv(dir string, extraEnv []string, args ...string) (string, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultGitTimeout)
 	defer cancel()
-	return runGitContext(ctx, dir, extraEnv, args...)
+	return runGitContext(ctx, dir, extraEnv, append([]string{"-c", "core.autocrlf=false", "-c", "core.eol=lf"}, args...)...)
 }
 
 func gitCommonDir(dir string) (string, error) {
@@ -171,11 +172,19 @@ func gitCommonDir(dir string) (string, error) {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)
 	}
-	p = filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return resolved, nil
+	return filepath.Clean(p), nil
+}
+
+// sameDir reports whether two paths lead to the same existing folder. Comparing the paths
+// themselves isn't enough: Git resolves symlinks, and on Windows also short names
+// (RUNNER~1), junctions, mapped drives and letter case.
+func sameDir(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
 	}
-	return p, nil
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
 }
 
 func gitDirPath(dir string) (string, error) {
@@ -192,7 +201,7 @@ func gitDirPath(dir string) (string, error) {
 
 // VerifyRepoRoot confirms dir is a Git repository/worktree root (not a subdirectory).
 func VerifyRepoRoot(dir string) (string, error) {
-	absDir, err := filepath.Abs(expandHome(dir))
+	absDir, err := config.AbsPath(dir)
 	if err != nil {
 		return "", err
 	}
@@ -200,22 +209,14 @@ func VerifyRepoRoot(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s is not inside a git worktree: %w (%s)", absDir, err, strings.TrimSpace(stderr))
 	}
-	top := filepath.Clean(strings.TrimSpace(topOut))
-	canonDir := filepath.Clean(absDir)
-	if r, err := filepath.EvalSymlinks(canonDir); err == nil {
-		canonDir = r
-	}
-	canonTop := top
-	if r, err := filepath.EvalSymlinks(canonTop); err == nil {
-		canonTop = r
-	}
-	if canonDir != canonTop {
+	top := strings.TrimSpace(topOut)
+	if !sameDir(absDir, top) {
 		return "", fmt.Errorf("%s is a subdirectory, not the wiki root (run against %s instead)", absDir, top)
 	}
 	return top, nil
 }
 
-// SameRepo reports whether dirA and dirB share the same canonical Git common directory.
+// SameRepo reports whether dirA and dirB share the same Git common directory.
 func SameRepo(dirA, dirB string) bool {
 	ca, err := gitCommonDir(dirA)
 	if err != nil {
@@ -225,7 +226,7 @@ func SameRepo(dirA, dirB string) bool {
 	if err != nil {
 		return false
 	}
-	return ca == cb
+	return sameDir(ca, cb)
 }
 
 func withSyncLockContext(ctx context.Context, repoDir string, fn func() error) error {
@@ -240,14 +241,14 @@ func withSyncLockContext(ctx context.Context, repoDir string, fn func() error) e
 	}
 	defer f.Close()
 
-	// Acquire flock without blocking context cancellation/deadlines.
+	// Poll for the lock so waiting respects context cancellation and deadlines.
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {
+		locked, err := tryLockFile(f)
+		if err != nil {
 			return fmt.Errorf("acquire sync lock: %w", err)
+		}
+		if locked {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -255,7 +256,7 @@ func withSyncLockContext(ctx context.Context, repoDir string, fn func() error) e
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer unlockFile(f)
 
 	return fn()
 }
@@ -339,7 +340,7 @@ func writeSession(wtPath string, s kbSession) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
+	if err := replaceFile(tmpPath, p); err != nil {
 		return err
 	}
 	cleanup = false
@@ -386,7 +387,7 @@ func ensureOwnedWorktree(cfg Config, wtPath string) (kbSession, error) {
 	if err != nil {
 		return zero, fmt.Errorf("resolve worktree %s: %w", wtPath, err)
 	}
-	if repoCommon != wtCommon {
+	if !sameDir(repoCommon, wtCommon) {
 		return zero, fmt.Errorf("%s belongs to a different git repository (%s != %s)", wtPath, wtCommon, repoCommon)
 	}
 
@@ -410,7 +411,7 @@ func Sync(cfg Config) (SyncResult, error) {
 	return SyncContext(ctx, cfg)
 }
 
-// SyncContext fast-forwards cfg.RepoDir to cfg.Remote/cfg.Branch if strictly behind, serialized by flock.
+// SyncContext fast-forwards cfg.RepoDir to cfg.Remote/cfg.Branch if strictly behind, serialized by the sync lock.
 func SyncContext(ctx context.Context, cfg Config) (SyncResult, error) {
 	var res SyncResult
 
@@ -638,7 +639,7 @@ func Begin(cfg Config, slug string) (string, error) {
 	}
 
 	name := fmt.Sprintf("edit-%s-%s", sanitizeSlug(slug), randomHex(3))
-	wtPath := filepath.Join(cfg.WorktreesDir, name)
+	wtPath := filepath.ToSlash(filepath.Join(cfg.WorktreesDir, name))
 	ref := cfg.Remote + "/" + cfg.Branch
 
 	if _, stderr, err := runGit(cfg.RepoDir, "worktree", "add", "--detach", wtPath, ref); err != nil {
@@ -659,7 +660,7 @@ func Begin(cfg Config, slug string) (string, error) {
 
 // Abort removes a temporary `kb begin` worktree belonging to cfg.RepoDir without pushing.
 func Abort(cfg Config, wtPath string) error {
-	wtPath, err := filepath.Abs(expandHome(wtPath))
+	wtPath, err := config.AbsPath(wtPath)
 	if err != nil {
 		return err
 	}
@@ -726,7 +727,7 @@ func (e *RebaseConflictError) Error() string {
 func Finish(cfg Config, opts FinishOptions) (FinishResult, error) {
 	var res FinishResult
 
-	wtPath, err := filepath.Abs(expandHome(opts.Worktree))
+	wtPath, err := config.AbsPath(opts.Worktree)
 	if err != nil {
 		return res, err
 	}
@@ -999,7 +1000,7 @@ func finishContinue(cfg Config, wtPath string, session kbSession) (FinishResult,
 			}
 		}
 
-		if _, stderr, err := runGitEnv(wtPath, []string{"GIT_EDITOR=true"}, "rebase", "--continue"); err != nil {
+		if _, stderr, err := runGitEnv(wtPath, []string{"GIT_EDITOR=:"}, "rebase", "--continue"); err != nil {
 			if files, _ := unmergedFiles(wtPath); len(files) > 0 {
 				return res, &RebaseConflictError{Worktree: wtPath, Files: files}
 			}
