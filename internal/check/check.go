@@ -62,7 +62,7 @@ var (
 		".gitattributes": true,
 		config.FileName:  true,
 	}
-	driveLinkRE    = regexp.MustCompile(`^[a-zA-Z]:[/\\]`)
+	driveLinkRE    = regexp.MustCompile(`^[a-zA-Z]:`)
 	schemeRE       = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
 	dirSegRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 	fileNameRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
@@ -613,7 +613,7 @@ func CheckRepo(root string, cfg config.Wiki) ([]Issue, error) {
 			}
 
 			decoded := unescapeQuiet(filePart)
-			if strings.HasPrefix(decoded, "/") {
+			if strings.HasPrefix(decoded, "/") || strings.HasPrefix(decoded, "\\") {
 				issues = append(issues, absoluteLinkIssue(src, lnk.line, target))
 				continue
 			}
@@ -1092,7 +1092,7 @@ func Backlinks(root, targetPath string, cfg config.Wiki) ([]string, error) {
 		found := false
 		for _, lnk := range doc.links {
 			target := strings.TrimSpace(lnk.target)
-			if target == "" || schemeRE.MatchString(target) {
+			if target == "" || driveLinkRE.MatchString(unescapeQuiet(target)) || schemeRE.MatchString(target) {
 				continue
 			}
 			filePart := target
@@ -1103,6 +1103,9 @@ func Backlinks(root, targetPath string, cfg config.Wiki) ([]string, error) {
 				continue
 			}
 			decoded := unescapeQuiet(filePart)
+			if strings.HasPrefix(decoded, "/") || strings.HasPrefix(decoded, "\\") {
+				continue
+			}
 			resolved := path.Clean(decoded)
 			if srcDir != "." {
 				resolved = path.Clean(path.Join(srcDir, decoded))

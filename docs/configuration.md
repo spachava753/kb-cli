@@ -29,7 +29,7 @@ Other environment variables:
 
 - `KB_AGENT`: default for `kb finish --agent`.
 - `KB_CONFIG`: path of the user config file, instead of the default location.
-- `GIT_SSH_COMMAND`: passed through to Git. When it is unset, `kb` runs SSH with `BatchMode=yes` and a 10 second connect timeout so a remote that wants a password fails instead of hanging. (If `GIT_SSH` is set, `kb` leaves SSH alone.)
+- `GIT_SSH_COMMAND`: passed through to Git. When it is unset, `kb` runs SSH with `BatchMode=yes` and a 10 second connect timeout so a remote that wants a password fails instead of hanging. (If `GIT_SSH` is set, `kb` leaves SSH alone. Note that `GIT_SSH_COMMAND` overrides Git's `core.sshCommand`, so if you rely on `core.sshCommand`—for example Windows OpenSSH or 1Password's SSH agent—set `GIT_SSH_COMMAND` instead.)
 - `GCM_INTERACTIVE`: passed through to Git. When it is unset, `kb` sets it to `never`, so [Git Credential Manager](https://github.com/git-ecosystem/git-credential-manager) uses saved credentials but never opens a sign-in window. Sign in once with plain `git fetch` or `git push`.
 
 ### User config

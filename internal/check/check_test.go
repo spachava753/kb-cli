@@ -180,13 +180,27 @@ func TestCRLFReportsSameIssuesAsLF(t *testing.T) {
 
 func TestWindowsAbsoluteLinksRejected(t *testing.T) {
 	root := makeMiniWiki(t)
-	writeFile(t, root, "computers/laptop/notes.md", "# Laptop\n\n[a](C:/Users/me/kb/x.md) [b](d:%5Cnotes%5Cx.md) [mail](mailto:me@example.com)\n")
+	writeFile(t, root, "computers/laptop/notes.md", "# Laptop\n\n"+
+		"[a](C:/Users/me/kb/x.md) "+
+		"[b](d:%5Cnotes%5Cx.md) "+
+		"[c](C:\\_notes\\x.md) "+
+		"[d](C:notes.md) "+
+		"[e](\\\\\\\\server\\\\share\\\\x.md) "+
+		"[f](%5C%5Cserver%5Cshare%5Cx.md) "+
+		"[g](//server/share/x.md) "+
+		"[h](\\notes.md) "+
+		"[mail](mailto:me@example.com)\n")
 	issues, err := CheckRepo(root, testConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(issues) != 2 || !strings.Contains(issues[0].Message, "absolute link") || !strings.Contains(issues[1].Message, "absolute link") {
-		t.Fatalf("expected two absolute link issues, got:\n%s", joinIssues(issues))
+	if len(issues) != 8 {
+		t.Fatalf("expected 8 absolute link issues, got %d:\n%s", len(issues), joinIssues(issues))
+	}
+	for _, iss := range issues {
+		if !strings.Contains(iss.Message, "absolute link") {
+			t.Errorf("expected absolute link issue, got: %s", iss)
+		}
 	}
 }
 

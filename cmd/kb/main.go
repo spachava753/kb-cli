@@ -454,7 +454,8 @@ func cmdFinish(cfg repo.Config, args []string, stdin io.Reader, stdout, stderr i
 			fmt.Fprintf(stderr, "error reading --why-file: %v\n", err)
 			return 1
 		}
-		whyText = strings.TrimPrefix(string(data), "\ufeff") // a byte order mark from a Windows editor
+		// Strip a UTF-8 BOM and normalize CRLF from Windows editors.
+		whyText = strings.ReplaceAll(strings.TrimPrefix(string(data), "\ufeff"), "\r\n", "\n")
 	}
 
 	res, err := repo.Finish(cfg, repo.FinishOptions{

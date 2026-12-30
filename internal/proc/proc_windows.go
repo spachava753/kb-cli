@@ -64,7 +64,8 @@ func addToJobAndResume(job windows.Handle, pid uint32) error {
 }
 
 // resume starts a process created with CREATE_SUSPENDED. os/exec doesn't expose the
-// handle of the main thread, so look it up; a suspended process has no other threads.
+// handle of the main thread, so look it up and resume the suspended thread (ignoring any
+// non-suspended thread an external hook may have injected).
 func resume(pid uint32) error {
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
@@ -73,19 +74,23 @@ func resume(pid uint32) error {
 	defer windows.CloseHandle(snapshot)
 
 	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
-	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
-		if entry.OwnerProcessID != pid {
-			continue
+	for err = windows.Thread32First(snapshot, &entry); err == nil; {
+		if entry.OwnerProcessID == pid {
+			thread, openErr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+			if openErr != nil {
+				return fmt.Errorf("open main thread of process %d: %w", pid, openErr)
+			}
+			prev, resumeErr := windows.ResumeThread(thread)
+			windows.CloseHandle(thread)
+			if resumeErr != nil {
+				return fmt.Errorf("resume process %d: %w", pid, resumeErr)
+			}
+			if prev > 0 {
+				return nil
+			}
 		}
-		thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
-		if err != nil {
-			return fmt.Errorf("open main thread of process %d: %w", pid, err)
-		}
-		defer windows.CloseHandle(thread)
-		if _, err := windows.ResumeThread(thread); err != nil {
-			return fmt.Errorf("resume process %d: %w", pid, err)
-		}
-		return nil
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		err = windows.Thread32Next(snapshot, &entry)
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return fmt.Errorf("list threads: %w", err)

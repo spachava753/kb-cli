@@ -215,7 +215,11 @@ func TestInitConfigGuideAndEndToEnd(t *testing.T) {
 		t.Fatalf("finish without index link: code=%d stderr=%q", code, stderr)
 	}
 	mustWrite("README.md", "# Wiki\n\n- [Recipes](recipes/README.md)\n")
-	code, stdout, stderr = runCLI("--repo", wiki, "finish", wt, "--area", "recipes", "--summary", "Add bread recipe", "--why", "Started a recipes section with a basic loaf.", "--agent", "test")
+	whyFile := filepath.Join(base, "why.txt")
+	if err := os.WriteFile(whyFile, []byte("\ufeffStarted a recipes section with a basic loaf.\r\nSecond line.\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCLI("--repo", wiki, "finish", wt, "--area", "recipes", "--summary", "Add bread recipe", "--why-file", whyFile, "--agent", "test")
 	if code != 0 || !strings.Contains(stdout, "recipes: Add bread recipe") {
 		t.Fatalf("finish: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -224,7 +228,7 @@ func TestInitConfigGuideAndEndToEnd(t *testing.T) {
 	}
 
 	code, stdout, _ = runCLI("--repo", wiki, "log", "--trailer", "Agent=test")
-	if code != 0 || !strings.Contains(stdout, "- recipes: Add bread recipe (") || !strings.Contains(stdout, "[test]") || !strings.Contains(stdout, "  Started a recipes section") {
+	if code != 0 || !strings.Contains(stdout, "- recipes: Add bread recipe (") || !strings.Contains(stdout, "[test]") || !strings.Contains(stdout, "  Started a recipes section") || strings.Contains(stdout, "\ufeff") || strings.Contains(stdout, "\r") {
 		t.Fatalf("log: code=%d stdout=%q", code, stdout)
 	}
 	if code, stdout, _ := runCLI("--repo", wiki, "backlinks", "recipes/bread.md"); code != 0 || strings.TrimSpace(stdout) != "recipes/README.md" {
